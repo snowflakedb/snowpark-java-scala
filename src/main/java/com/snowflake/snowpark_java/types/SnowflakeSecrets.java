@@ -77,11 +77,8 @@ public class SnowflakeSecrets {
   }
 
   /**
-   * Get the value of an external secret (secret type {@code EXTERNAL_SECRET}), which points to a
-   * secret in AWS, Azure, or GCP. On success, it returns the unparsed JSON text read from the cloud
-   * provider, whose {@code value} key holds the secret value. This method is in private preview.
-   *
-   * <p>External secrets are not supported in SPCS container environments.
+   * Get the JSON value of the external secret. On success, it returns the JSON text read from the
+   * secret manager.
    *
    * @param secretName name of the secret object.
    */
