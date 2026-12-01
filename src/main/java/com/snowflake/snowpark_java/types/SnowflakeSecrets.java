@@ -75,6 +75,16 @@ public class SnowflakeSecrets {
   public String getOAuthAccessToken(String secretName) {
     throw new UnsupportedOperationException();
   }
+
+  /**
+   * Get the JSON value of the external secret. On success, it returns the JSON text read from the
+   * secret manager.
+   *
+   * @param secretName name of the secret object.
+   */
+  public String getExternalSecretJson(String secretName) {
+    throw new UnsupportedOperationException();
+  }
 }
 
 /** SPCS-specific implementation of SnowflakeSecrets. */
