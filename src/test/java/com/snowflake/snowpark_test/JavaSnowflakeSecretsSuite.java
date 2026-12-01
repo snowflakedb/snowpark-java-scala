@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import org.junit.After;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -113,6 +114,15 @@ public class JavaSnowflakeSecretsSuite {
     } catch (IllegalArgumentException e) {
       assert e.getMessage().contains("does not exist or not authorized");
     }
+  }
+
+  @Test
+  public void testExternalSecretNotSupportedInSclsSpcs() {
+    SnowflakeSecrets secrets = SnowflakeSecrets.newInstance();
+
+    // External secrets are not written to SPCS secret files.
+    Assert.assertThrows(
+        UnsupportedOperationException.class, () -> secrets.getExternalSecretJson("any_secret"));
   }
 
   /** Helper method to set environment variables for testing. */
