@@ -1,0 +1,117 @@
+package com.snowflake.snowpark
+
+import java.sql.{Connection, PreparedStatement, ResultSet, ResultSetMetaData, SQLException}
+
+import com.snowflake.snowpark.internal.Utils.TempObjectType
+import com.snowflake.snowpark.internal.analyzer.TempType
+import com.snowflake.snowpark.internal.jdbc.SnowflakeSession
+import com.snowflake.snowpark.internal.jdbc3.Jdbc3Session
+import com.snowflake.snowpark.internal.sproc.StoredProcSessionFactory
+import net.snowflake.client.jdbc.SnowflakeConnectionV1
+import org.mockito.ArgumentMatchers.{any, anyInt, anyString}
+import org.mockito.Mockito
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.funsuite.AnyFunSuite
+
+import scala.collection.JavaConverters._
+
+// Runs on the legacy JDBC 3.x test classpath. The JDBC 4.x selection is tested in jdbc4Compat.
+class StoredProcSessionFactorySuite extends AnyFunSuite with BeforeAndAfterEach {
+
+  override def afterEach(): Unit = {
+    Session.resetGlobalStoredProcSession()
+    super.afterEach()
+  }
+
+  // A stored-procedure session over mocks, and the SQL it sent to its connection. A statement
+  // fails when its SQL contains one of `failing`.
+  private def sessionOverMocks(failing: Set[String] = Set.empty) = {
+    val sql = new java.util.concurrent.CopyOnWriteArrayList[String]()
+    val connection = Mockito.mock(classOf[Connection])
+    Mockito.when(connection.isClosed).thenReturn(false)
+    Mockito.when(connection.prepareStatement(anyString())).thenAnswer { invocation =>
+      val query = invocation.getArgument[String](0)
+      sql.add(query)
+      if (failing.exists(query.contains)) {
+        throw new SQLException(s"cannot run: $query")
+      }
+      val meta = Mockito.mock(classOf[ResultSetMetaData])
+      Mockito.when(meta.getColumnCount).thenReturn(0)
+      val rs = Mockito.mock(classOf[ResultSet])
+      Mockito.when(rs.getMetaData).thenReturn(meta)
+      val statement = Mockito.mock(classOf[PreparedStatement])
+      Mockito.when(statement.executeQuery()).thenReturn(rs)
+      statement
+    }
+    val sfSession = Mockito.mock(classOf[SnowflakeSession])
+    Mockito.when(sfSession.isStoredProcedure).thenReturn(true)
+    Mockito.when(sfSession.getConnection).thenReturn(connection)
+    Mockito.when(sfSession.getColumnFields(any(), anyInt())).thenReturn(Nil)
+    (Session.builder.createInternal(Some(sfSession)), sql.asScala, sfSession)
+  }
+
+  test("fromJdbcConnection wraps a JDBC 3.x connection in a stored-procedure Jdbc3Session") {
+    val connection = Mockito.mock(classOf[SnowflakeConnectionV1])
+    val session = StoredProcSessionFactory.fromJdbcConnection(connection)
+    assert(session.conn.isStoredProc)
+    assert(session.conn.sfSession.isInstanceOf[Jdbc3Session])
+    assert(session.conn.connection eq connection)
+    assert(Session.getActiveSession.contains(session))
+  }
+
+  test("fromJdbcConnection rejects null and connections that are not Snowflake's") {
+    intercept[IllegalArgumentException](StoredProcSessionFactory.fromJdbcConnection(null))
+    val e = intercept[IllegalArgumentException] {
+      StoredProcSessionFactory.fromJdbcConnection(Mockito.mock(classOf[Connection]))
+    }
+    assert(e.getMessage.contains("not a Snowflake JDBC connection"))
+    // nothing became the session of the call
+    assert(Session.getActiveSession.isEmpty)
+  }
+
+  test("there is no way to hand over a driver-neutral session") {
+    val methods = StoredProcSessionFactory.getClass.getMethods.map(_.getName).toSet
+    assert(methods.contains("fromJdbcConnection"))
+    assert(!methods.contains("fromSnowflakeSession"))
+  }
+
+  test("dropTempObjects drops every temporary object Snowpark created, on the open connection") {
+    val (session, sql, _) = sessionOverMocks()
+    session.recordTempObjectIfNecessary(TempObjectType.Table, "db.s.T1", TempType.Temporary)
+    session.recordTempObjectIfNecessary(TempObjectType.View, "db.s.V1", TempType.Temporary)
+    assert(session.getTempObjectMap.size == 2)
+
+    StoredProcSessionFactory.dropTempObjects(session)
+
+    val drops = sql.filter(_.toLowerCase.startsWith("drop")).map(_.toLowerCase)
+    assert(drops.toSet == Set("drop table if exists db.s.t1", "drop view if exists db.s.v1"))
+    assert(session.getTempObjectMap.isEmpty)
+    // nothing is left to drop the second time
+    sql.clear()
+    StoredProcSessionFactory.dropTempObjects(session)
+    assert(sql.isEmpty)
+  }
+
+  test("dropTempObjects tries every object, then reports the first failure and retries only it") {
+    val (session, sql, _) = sessionOverMocks(failing = Set("T2", "T3"))
+    Seq("T1", "T2", "T3", "T4").foreach { name =>
+      session.recordTempObjectIfNecessary(TempObjectType.Table, s"db.s.$name", TempType.Temporary)
+    }
+
+    val e = intercept[SQLException](StoredProcSessionFactory.dropTempObjects(session))
+    assert(e.getMessage.startsWith("cannot run: drop"))
+    assert(e.getSuppressed.length == 1)
+    // every object was tried, even after a failure
+    assert(sql.size == 4)
+    // only the failures stay recorded
+    assert(session.getTempObjectMap.keySet.toSet == Set("db.s.T2", "db.s.T3"))
+
+    sql.clear()
+    intercept[SQLException](StoredProcSessionFactory.dropTempObjects(session))
+    assert(sql.size == 2)
+  }
+
+  test("dropTempObjects rejects null") {
+    intercept[IllegalArgumentException](StoredProcSessionFactory.dropTempObjects(null))
+  }
+}
