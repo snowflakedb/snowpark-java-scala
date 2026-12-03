@@ -77,7 +77,7 @@ jobs:
         env:
           SNOWPARK_FIPS: true
 
-  # Covers the BSD awk/sed and shasum tools shipped with macOS.
+  # Covers the Python XML rewrite and shasum tools used on macOS.
   test-local-jdbc-installer-macos:
     name: Local JDBC Installer - macOS
     runs-on: macos-latest

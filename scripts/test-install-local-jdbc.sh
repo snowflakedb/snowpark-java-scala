@@ -2,7 +2,8 @@
 #
 # Tests scripts/install-local-jdbc.sh with synthetic jar/POM files (no network, no JDBC needed).
 # Usage: scripts/test-install-local-jdbc.sh
-# The test uses POSIX command-line tools, so it runs on macOS as well as Linux.
+# The test uses POSIX command-line tools and python3 (needed by the installer), so it runs on macOS as
+# well as Linux.
 
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/install-local-jdbc.sh"
@@ -14,36 +15,28 @@ fail() { echo "[FAIL] $*" >&2; exit 1; }
 echo fake-jar > "$tmp/driver.jar"
 
 write_pom() { # artifact, placeholder, layout
-  local before= version="  <version>$2</version>" after=
+  local project='<project>' before= version="  <version>$2</version>"
   case "${3:-plain}" in
     plain) ;;
     comment-before-version)
       before='  <!-- <version>COMMENT</version> must not be treated as /project/version. -->' ;;
-    same-line-comment-before)
-      version="  <!-- <version>COMMENT</version> --> <version>$2</version>" ;;
-    same-line-comment-after)
-      version="  <version>$2</version> <!-- <version>COMMENT</version> -->" ;;
     same-line-comments-both)
       version="  <!-- <version>COMMENT</version> --><version>$2</version><!-- <version>COMMENT</version> -->" ;;
     multiline-comment)
       before=$'  <!--\n    <version>COMMENT</version>\n  -->' ;;
-    comment-opens-after-version)
-      version="  <version>$2</version> <!-- trailing"
-      after=$'    <version>COMMENT</version>\n  -->' ;;
-    comment-closes-before-version)
-      before=$'  <!-- leading\n    <version>COMMENT</version>'
-      version="  --> <version>$2</version>" ;;
+    namespaced) # like JDBC's public_pom.xml
+      project='<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">'
+      before='  <!-- <version>COMMENT</version> -->' ;;
     *) fail "unknown POM layout: $3" ;;
   esac
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
-<project>
+$project
   <modelVersion>4.0.0</modelVersion>
   <groupId>net.snowflake</groupId>
   <artifactId>$1</artifactId>
 $before
 $version
-$after
   <dependencies>
     <dependency>
       <artifactId>other</artifactId>
@@ -71,12 +64,16 @@ check_install() { # name, artifact, placeholder, version, layout, extra args...
   grep -q '<version>9.9.9</version>' "$installed.pom" || fail "$name: dependency version changed"
   [ "$(grep -F -o "<version>$version</version>" "$installed.pom" | wc -l | tr -d ' ')" = 1 ] ||
     fail "$name: more than one version replaced"
+  if [ "$layout" = namespaced ]; then
+    grep -q 'xmlns="http://maven.apache.org/POM/4.0.0"' "$installed.pom" || fail "$name: default namespace lost"
+    grep -q 'xsi:schemaLocation=' "$installed.pom" || fail "$name: xsi prefix lost"
+    ! grep -q 'ns0:' "$installed.pom" || fail "$name: namespace prefixes rewritten"
+  fi
   grep -q '^sha256: [0-9a-f]\{64\}$' "$tmp/$name.out" || fail "$name: no sha256 reported"
 }
 
 check_install multiline snowflake-jdbc "PLACEHOLDER" 4.4.2-SNAPSHOT plain
-for layout in same-line-comment-before same-line-comment-after same-line-comments-both \
-  multiline-comment comment-opens-after-version comment-closes-before-version; do
+for layout in same-line-comments-both multiline-comment namespaced; do
   check_install "$layout" snowflake-jdbc "PLACEHOLDER" 4.4.2-SNAPSHOT "$layout"
 done
 check_install comment snowflake-jdbc "PLACEHOLDER" 4.4.2-SNAPSHOT comment-before-version
@@ -93,6 +90,18 @@ if "$script" --repo "$tmp/wrong-repo" --version 1 --jar "$tmp/driver.jar" --pom 
   > /dev/null 2>&1; then
   fail "wrong artifact POM was accepted"
 fi
+
+# POMs with another groupId, no project version, or malformed XML are rejected without leaving files
+sed 's|<groupId>net.snowflake</groupId>|<groupId>other</groupId>|' "$tmp/multiline.pom" > "$tmp/group.pom"
+sed '/<version>PLACEHOLDER<\/version>/d' "$tmp/multiline.pom" > "$tmp/noversion.pom"
+sed 's|</project>||' "$tmp/multiline.pom" > "$tmp/malformed.pom"
+for bad in group noversion malformed; do
+  if "$script" --repo "$tmp/$bad-repo" --version 1 --jar "$tmp/driver.jar" --pom "$tmp/$bad.pom" \
+    > /dev/null 2>&1; then
+    fail "$bad POM was accepted"
+  fi
+  [ ! -e "$tmp/$bad-repo/net/snowflake/snowflake-jdbc/1" ] || fail "$bad POM left a partial install"
+done
 
 # a build POM with a parent is rejected
 sed 's|<modelVersion>|<parent><artifactId>p</artifactId></parent><modelVersion>|' \

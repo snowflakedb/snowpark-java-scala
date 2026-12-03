@@ -95,8 +95,9 @@ placed on a production classpath. Fat jars never contain a JDBC driver.
 - To validate an unreleased driver locally (local-only; never for a release), do **not** install it
   into `~/.m2`: a locally built snapshot there has the JDBC *build* POM, which pulls in hundreds of
   internal transitive jars and changes Snowpark's own dependency versions, so the result is not
-  representative. Instead put the jar and JDBC's `public_pom.xml` (`FIPS/public_pom.xml` for FIPS,
-  with `--fips`) into an isolated repository of your choice, then run sbt against it:
+  representative. Instead use `scripts/install-local-jdbc.sh` (requires Python 3.8+) to put the jar
+  and JDBC's `public_pom.xml` (`FIPS/public_pom.xml` with `--fips`) in an isolated repository, then
+  run sbt:
 
   ```bash
   scripts/install-local-jdbc.sh --repo "$REPO" --version 4.4.2-SNAPSHOT \
