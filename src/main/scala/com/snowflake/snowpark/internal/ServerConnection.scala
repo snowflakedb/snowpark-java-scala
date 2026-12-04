@@ -38,6 +38,7 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.runtime.universe.TypeTag
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
 private[snowpark] case class QueryResult(
     rows: Option[Array[Row]],
@@ -899,6 +900,27 @@ private[snowpark] class ServerConnection(
     qs
   }
 
+  // Post actions typically clean up temporary objects, so every one of them is attempted in order
+  // even if an earlier one fails. Once all have been attempted, the first failure is rethrown and
+  // any later failures are attached to it as suppressed exceptions.
+  private def runPostActions(
+      postActions: Seq[Query],
+      placeholders: mutable.HashMap[String, String]): Unit = {
+    var firstFailure: Option[Throwable] = None
+    postActions.foreach { action =>
+      try {
+        action.runQuery(this, placeholders)
+      } catch {
+        case NonFatal(e) =>
+          firstFailure match {
+            case None => firstFailure = Some(e)
+            case Some(first) => if (first ne e) first.addSuppressed(e)
+          }
+      }
+    }
+    firstFailure.foreach(e => throw e)
+  }
+
   private[snowpark] def getAsyncResult(
       queryID: String,
       maxWaitTimeInSecond: Long,
@@ -915,7 +937,7 @@ private[snowpark] class ServerConnection(
           val lastQueryId = queryIDs.last
           statement.executeQuery(Query.resultScanQuery(lastQueryId).sql)
           val placeholders = mutable.HashMap.empty[String, String]
-          plan.foreach(_.postActions.foreach(_.runQuery(this, placeholders)))
+          plan.foreach(p => runPostActions(p.postActions, placeholders))
           resultSetToIterator(statement)
         } catch {
           case t: Throwable =>
