@@ -1,11 +1,21 @@
 package com.snowflake.snowpark
 
+import com.snowflake.snowpark.internal.ServerConnection
 import com.snowflake.snowpark.internal.analyzer._
 import com.snowflake.snowpark.types._
-import net.snowflake.client.core.QueryStatus
-import net.snowflake.client.jdbc.{SnowflakeResultSet, SnowflakeSQLException, SnowflakeStatement}
+import net.snowflake.client.core.{QueryStatus, SFBaseSession}
+import net.snowflake.client.jdbc.{
+  SnowflakeConnectionV1,
+  SnowflakeResultSet,
+  SnowflakeSQLException,
+  SnowflakeStatement
+}
+import net.snowflake.client.jdbc.telemetry.{Telemetry => JdbcTelemetry}
+import org.mockito.ArgumentMatchers.anyString
+import org.mockito.Mockito.{mock, never, times, verify, when}
 
-import scala.collection.mutable.ArrayBuffer
+import java.sql.{ResultSet, ResultSetMetaData, SQLException, Statement}
+import scala.collection.mutable.{ArrayBuffer, HashMap}
 
 class ServerConnectionSuite extends SNTestBase {
 
@@ -131,6 +141,138 @@ class ServerConnectionSuite extends SNTestBase {
     }
     assert(ex2.getMessage.contains("Numeric value 'not_a_number' is not recognized"))
     assert(ex2.getMessage.contains("Uncaught Execution of multiple statements failed on statement"))
+  }
+
+  // A post action that records every attempt to run it and optionally fails.
+  private class RecordingPostAction(
+      name: String,
+      attempts: ArrayBuffer[String],
+      failure: Option[Exception] = None)
+      extends Query(s"drop table if exists $name", s"place_holder_$name", true, Seq.empty) {
+    override def runQuery(
+        conn: ServerConnection,
+        placeholders: HashMap[String, String],
+        statementParameters: Map[String, Any]): String = {
+      attempts += name
+      failure.foreach(e => throw e)
+      name
+    }
+  }
+
+  // getAsyncResult() is exercised against a mocked JDBC connection, so these tests do not
+  // issue any query to the server.
+  private class AsyncResultFixture(
+      postActions: Seq[Query],
+      resultScanFailure: Option[SQLException] = None) {
+    private val queryId = "async_query_id"
+    val statement: Statement = mock(classOf[Statement])
+    val plan: SnowflakePlan = {
+      val mockSession = mock(classOf[Session])
+      when(mockSession.isLazyAnalysis).thenReturn(true)
+      new SnowflakePlan(
+        Seq(Query("select 1")),
+        "select 1",
+        postActions,
+        mockSession,
+        None,
+        supportAsyncMode = true)
+    }
+    val conn: ServerConnection = {
+      val sfSession = mock(classOf[SFBaseSession])
+      when(sfSession.getQueryStatus(queryId)).thenReturn(QueryStatus.SUCCESS)
+      when(sfSession.getTelemetryClient).thenReturn(mock(classOf[JdbcTelemetry]))
+      val jdbcConn = mock(classOf[SnowflakeConnectionV1])
+      when(jdbcConn.getSFBaseSession).thenReturn(sfSession)
+      when(jdbcConn.getChildQueryIds(queryId)).thenReturn(Array("child_query_id"))
+      when(jdbcConn.createStatement()).thenReturn(statement)
+      resultScanFailure.foreach(e => when(statement.executeQuery(anyString())).thenThrow(e))
+      val resultSetMeta = mock(classOf[ResultSetMetaData])
+      when(resultSetMeta.getColumnCount).thenReturn(0)
+      val resultSet = mock(classOf[ResultSet])
+      when(resultSet.getMetaData).thenReturn(resultSetMeta)
+      // one (empty) row, so the iterator keeps the statement open until it is consumed
+      when(resultSet.next()).thenReturn(true, false)
+      when(statement.getResultSet).thenReturn(resultSet)
+      new ServerConnection(Map.empty, isScalaAPI = true, Some(jdbcConn))
+    }
+
+    def getAsyncResult(): (Iterator[Row], StructType) =
+      conn.getAsyncResult(queryId, Int.MaxValue, Some(plan))
+  }
+
+  test("ServerConnection.getAsyncResult() runs all post actions in order on success") {
+    val attempts = ArrayBuffer.empty[String]
+    val fixture = new AsyncResultFixture(
+      Seq(
+        new RecordingPostAction("first", attempts),
+        new RecordingPostAction("second", attempts),
+        new RecordingPostAction("third", attempts)))
+
+    val (iterator, schema) = fixture.getAsyncResult()
+
+    assert(attempts == Seq("first", "second", "third"))
+    assert(schema.isEmpty)
+    // the statement backs the returned iterator, so it must stay open on success
+    assert(iterator.hasNext)
+    verify(fixture.statement, never()).close()
+  }
+
+  test("ServerConnection.getAsyncResult() attempts later post actions after one fails") {
+    val attempts = ArrayBuffer.empty[String]
+    val failure = new SQLException("failed to drop first")
+    val fixture = new AsyncResultFixture(
+      Seq(
+        new RecordingPostAction("first", attempts, Some(failure)),
+        new RecordingPostAction("second", attempts),
+        new RecordingPostAction("third", attempts)))
+
+    val ex = intercept[SQLException] {
+      fixture.getAsyncResult()
+    }
+
+    // every post action is attempted, and the first failure is the one reported
+    assert(attempts == Seq("first", "second", "third"))
+    assert(ex.eq(failure))
+    assert(ex.getSuppressed.isEmpty)
+    // no result is returned, so the statement is closed
+    verify(fixture.statement, times(1)).close()
+  }
+
+  test("ServerConnection.getAsyncResult() suppresses later post action failures") {
+    val attempts = ArrayBuffer.empty[String]
+    val failure1 = new SQLException("failed to drop first")
+    val failure3 = new IllegalStateException("failed to drop third")
+    val fixture = new AsyncResultFixture(
+      Seq(
+        new RecordingPostAction("first", attempts, Some(failure1)),
+        new RecordingPostAction("second", attempts),
+        new RecordingPostAction("third", attempts, Some(failure3)),
+        new RecordingPostAction("fourth", attempts)))
+
+    val ex = intercept[SQLException] {
+      fixture.getAsyncResult()
+    }
+
+    assert(attempts == Seq("first", "second", "third", "fourth"))
+    assert(ex.eq(failure1))
+    assert(ex.getSuppressed.toSeq == Seq(failure3))
+    verify(fixture.statement, times(1)).close()
+  }
+
+  test("ServerConnection.getAsyncResult() does not run post actions if the result scan fails") {
+    val attempts = ArrayBuffer.empty[String]
+    val scanFailure = new SQLException("failed to scan result")
+    val fixture = new AsyncResultFixture(
+      Seq(new RecordingPostAction("first", attempts), new RecordingPostAction("second", attempts)),
+      Some(scanFailure))
+
+    val ex = intercept[SQLException] {
+      fixture.getAsyncResult()
+    }
+
+    assert(ex.eq(scanFailure))
+    assert(attempts.isEmpty)
+    verify(fixture.statement, times(1)).close()
   }
 
   test("ServerConnection.getStatementParameters()") {
