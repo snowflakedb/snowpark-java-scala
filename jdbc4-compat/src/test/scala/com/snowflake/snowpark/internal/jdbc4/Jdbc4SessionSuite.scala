@@ -10,7 +10,6 @@ import com.snowflake.snowpark.internal.jdbc.StructuredParityCases._
 import com.snowflake.snowpark.internal.jdbc4.Jdbc4Fakes._
 import com.snowflake.snowpark.types.{BooleanType, StringType, StructuredMapType}
 import net.snowflake.client.api.connection.{DownloadStreamConfig, UploadStreamConfig}
-import net.snowflake.client.api.driver.SnowflakeDriver
 import net.snowflake.client.api.exception.SnowflakeSQLException
 import net.snowflake.client.api.resultset.QueryStatus
 import org.scalatest.funsuite.AnyFunSuite
@@ -178,16 +177,18 @@ class Jdbc4SessionSuite extends AnyFunSuite {
       override def isReauthenticationRequired: Boolean = true
     }
     assert(session.isReauthenticationRequest(expired))
-    assert(!session.isReauthenticationRequest(new SnowflakeSQLException("x", "08001", 390112)))
+    // 390112 (session expired) is one of the driver's reauthentication codes; 2003 is not
+    assert(session.isReauthenticationRequest(new SnowflakeSQLException("x", "08001", 390112)))
+    assert(!session.isReauthenticationRequest(new SnowflakeSQLException("x", "42000", 2003)))
     assert(!session.isReauthenticationRequest(new SQLException("plain")))
     assert(!session.isReauthenticationRequest(new RuntimeException("other")))
   }
 
   // ---- the client application identity ----
 
-  test("a client logs in as Snowpark with the driver's public properties") {
-    assert(SnowflakeDriver.CLIENT_APP_ID_PROPERTY == "clientAppId")
-    assert(SnowflakeDriver.CLIENT_APP_VERSION_PROPERTY == "clientAppVersion")
+  test("a client logs in as Snowpark with the driver's internal application properties") {
+    assert(Jdbc4Session.InternalApplicationNameProperty == "internalApplicationName")
+    assert(Jdbc4Session.InternalApplicationVersionProperty == "internalApplicationVersion")
     val given = new Properties()
     given.put("user", "u")
     given.put("clientAppId", "Mine")
@@ -196,21 +197,75 @@ class Jdbc4SessionSuite extends AnyFunSuite {
 
     val properties = Jdbc4Session.clientProperties(given)
 
-    // Snowpark's identity replaces one that the caller set, and the rest is kept
-    assert(properties.get(SnowflakeDriver.CLIENT_APP_ID_PROPERTY) == "Snowpark")
+    assert(properties.get("internalApplicationName") == "Snowpark")
     assert(
-      properties.get(SnowflakeDriver.CLIENT_APP_VERSION_PROPERTY) ==
+      properties.get("internalApplicationVersion") ==
         Utils.extractValidVersionNumber(Utils.Version))
+    // unrelated caller properties are preserved
+    assert(properties.get("clientAppId") == "Mine")
+    assert(properties.get("clientAppVersion") == "0.0.1")
     assert(properties.get("user") == "u")
     assert(properties.get("a-number") == Integer.valueOf(5))
-    assert(properties.size == 4)
+    assert(properties.size == 6)
     // the caller's properties are not modified
-    assert(given.get("clientAppId") == "Mine")
-    assert(given.get("clientAppVersion") == "0.0.1")
+    assert(given.size == 4)
+    assert(!given.containsKey("internalApplicationName"))
+    assert(!given.containsKey("internalApplicationVersion"))
 
     // the characters the driver accepts for the two properties
-    assert(properties.getProperty("clientAppId").matches("[A-Za-z][A-Za-z0-9._-]{0,63}"))
-    assert(properties.getProperty("clientAppVersion").matches("[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"))
+    assert(
+      properties.getProperty("internalApplicationName").matches("[A-Za-z][A-Za-z0-9._-]{0,63}"))
+    assert(
+      properties
+        .getProperty("internalApplicationVersion")
+        .matches("[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"))
+  }
+
+  test("Snowpark's internal application identity replaces one that the caller set") {
+    val given = new Properties()
+    given.put("internalApplicationName", "Other")
+    given.put("internalApplicationVersion", "9.9.9")
+
+    val properties = Jdbc4Session.clientProperties(given)
+
+    assert(properties.get("internalApplicationName") == "Snowpark")
+    assert(
+      properties.get("internalApplicationVersion") ==
+        Utils.extractValidVersionNumber(Utils.Version))
+    assert(properties.size == 2)
+    assert(given.get("internalApplicationName") == "Other")
+    assert(given.get("internalApplicationVersion") == "9.9.9")
+  }
+
+  test("Snowpark's internal application identity replaces case variations from the caller") {
+    val given = new Properties()
+    given.put("INTERNALAPPLICATIONNAME", "Upper")
+    given.put("InternalApplicationName", "Mixed")
+    given.put("internalapplicationversion", "1.2.3")
+    given.put("INTERNALAPPLICATIONVERSION", "4.5.6")
+    given.put("user", "u")
+
+    val properties = Jdbc4Session.clientProperties(given)
+
+    assert(properties.size == 3)
+    assert(properties.get("internalApplicationName") == "Snowpark")
+    assert(
+      properties.get("internalApplicationVersion") ==
+        Utils.extractValidVersionNumber(Utils.Version))
+    assert(properties.get("user") == "u")
+    Seq(
+      "INTERNALAPPLICATIONNAME",
+      "InternalApplicationName",
+      "internalapplicationversion",
+      "INTERNALAPPLICATIONVERSION").foreach(k => assert(!properties.containsKey(k), k))
+    // the caller's properties are not modified
+    assert(given.size == 5)
+    assert(given.get("INTERNALAPPLICATIONNAME") == "Upper")
+    assert(given.get("InternalApplicationName") == "Mixed")
+    assert(given.get("internalapplicationversion") == "1.2.3")
+    assert(given.get("INTERNALAPPLICATIONVERSION") == "4.5.6")
+    assert(!given.containsKey("internalApplicationName"))
+    assert(!given.containsKey("internalApplicationVersion"))
   }
 
   test("a client with a connection string the driver does not accept fails with Snowpark's error") {

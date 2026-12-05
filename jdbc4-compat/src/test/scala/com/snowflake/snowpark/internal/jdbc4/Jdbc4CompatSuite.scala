@@ -83,9 +83,6 @@ class Jdbc4CompatSuite extends AnyFunSuite {
       "net.snowflake.client.api.connection.SnowflakeConnection",
       "submitTelemetry",
       classOf[String])
-    val driver = Class.forName("net.snowflake.client.api.driver.SnowflakeDriver")
-    assert(driver.getField("CLIENT_APP_ID_PROPERTY").get(null) == "clientAppId")
-    assert(driver.getField("CLIENT_APP_VERSION_PROPERTY").get(null) == "clientAppVersion")
   }
 
   test("a client session goes to the JDBC 4.x driver instead of the JDBC 3.x fallback") {

@@ -134,13 +134,19 @@ private[snowpark] final class Jdbc4Session(
 
 private[snowpark] object Jdbc4Session {
 
-  /** The client application identity Snowpark reports to Snowflake at login. */
+  /** The internal application identity Snowpark reports to Snowflake at login. */
   val ClientAppId = "Snowpark"
+
+  // The driver's documented connection property names for the internal application identity
+  // (SFSessionProperty.INTERNAL_APPLICATION_NAME / INTERNAL_APPLICATION_VERSION). They are plain
+  // strings here: the driver's public API exposes no constant for them.
+  private[snowpark] val InternalApplicationNameProperty = "internalApplicationName"
+  private[snowpark] val InternalApplicationVersionProperty = "internalApplicationVersion"
 
   /**
    * A client session on a new connection that the driver opens for `connURL`. The connection logs
-   * in as the Snowpark client application, with the Snowpark version, through the driver's public
-   * `clientAppId` and `clientAppVersion` connection properties.
+   * in as the Snowpark internal application, with the Snowpark version, through the driver's
+   * `internalApplicationName` and `internalApplicationVersion` connection properties.
    */
   def createClientSession(connURL: String, connParam: Properties): SnowflakeSession = {
     val driver = SnowflakeDriver.INSTANCE
@@ -153,17 +159,27 @@ private[snowpark] object Jdbc4Session {
   }
 
   /**
-   * The connection properties of a Snowpark client: the caller's, with the Snowpark client
-   * application identity. The driver requires the id and the version together, and accepts only its
-   * documented characters, which Snowpark's version number satisfies. The identity is Snowpark's,
-   * so it replaces one the caller might have set. `connParam` is not modified.
+   * The connection properties of a Snowpark client: the caller's, with the Snowpark internal
+   * application identity. The driver requires the name and the version together, and accepts only
+   * its documented characters, which Snowpark's version number satisfies. The identity is
+   * Snowpark's, so it replaces an internal one the caller might have set. The driver looks property
+   * names up case-insensitively, so every case variation of the two names is removed before the
+   * canonical pair is added. Other caller properties, including unrelated ones such as
+   * `clientAppId` and `clientAppVersion`, are preserved as given. `connParam` is not modified.
    */
   private[snowpark] def clientProperties(connParam: Properties): Properties = {
     val properties = new Properties()
     connParam.entrySet.asScala.foreach(e => properties.put(e.getKey, e.getValue))
-    properties.put(SnowflakeDriver.CLIENT_APP_ID_PROPERTY, ClientAppId)
+    properties.keySet.asScala.toList.foreach {
+      case key: String
+          if key.equalsIgnoreCase(InternalApplicationNameProperty) ||
+            key.equalsIgnoreCase(InternalApplicationVersionProperty) =>
+        properties.remove(key)
+      case _ =>
+    }
+    properties.put(InternalApplicationNameProperty, ClientAppId)
     properties.put(
-      SnowflakeDriver.CLIENT_APP_VERSION_PROPERTY,
+      InternalApplicationVersionProperty,
       Utils.extractValidVersionNumber(Utils.Version))
     properties
   }
