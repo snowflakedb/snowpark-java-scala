@@ -25,35 +25,17 @@ import com.snowflake.snowpark.internal.ParameterUtils.{
 }
 import com.snowflake.snowpark.internal.Utils.PackageNameDelimiter
 import com.snowflake.snowpark.internal.analyzer.{Attribute, Query, SnowflakePlan}
-import net.snowflake.client.jdbc.{
+import com.snowflake.snowpark.internal.jdbc.{
   FieldMetadata,
-  SnowflakeBaseResultSet,
-  SnowflakeConnectString,
-  SnowflakeConnectionV1,
-  SnowflakePreparedStatement,
-  SnowflakeReauthenticationRequest,
-  SnowflakeResultSet,
-  SnowflakeResultSetMetaData,
-  SnowflakeResultSetV1,
-  SnowflakeStatement,
-  SnowflakeUtil
+  QueryStatus,
+  SnowflakeErrorExtractor,
+  SnowflakeSession,
+  SnowflakeSessions
 }
 import com.snowflake.snowpark.types._
-import net.snowflake.client.core.arrow.StructObjectWrapper
-import net.snowflake.client.core.{
-  ArrowSqlInput,
-  ColumnTypeHelper,
-  QueryStatus,
-  SFArrowResultSet,
-  SFBaseResultSet
-}
-import net.snowflake.client.jdbc.internal.apache.arrow.vector.util.{
-  JsonStringArrayList,
-  JsonStringHashMap
-}
 
-import java.util
 import scala.collection.mutable
+import scala.collection.mutable.ArrayBuffer
 import scala.reflect.runtime.universe.TypeTag
 import scala.collection.JavaConverters._
 import scala.util.control.NonFatal
@@ -72,13 +54,11 @@ private[snowpark] object ServerConnection {
     new ServerConnection(options, isScalaAPI, None)
   }
 
-  def convertResultMetaToAttribute(meta: ResultSetMetaData): Seq[Attribute] =
+  def convertResultMetaToAttribute(
+      meta: ResultSetMetaData,
+      session: SnowflakeSession): Seq[Attribute] =
     (1 to meta.getColumnCount).map(index => {
-      val fieldMetadata = meta
-        .asInstanceOf[SnowflakeResultSetMetaData]
-        .getColumnFields(index)
-        .asScala
-        .toList
+      val fieldMetadata = session.getColumnFields(meta, index)
       val columnName = analyzer.quoteNameWithoutUpperCasing(meta.getColumnLabel(index))
       val dataType = meta.getColumnType(index)
       val fieldSize = meta.getPrecision(index)
@@ -101,57 +81,26 @@ private[snowpark] object ServerConnection {
       scale: Int,
       signed: Boolean,
       field: List[FieldMetadata] = List.empty): DataType = {
+    // the type of a nested field; there is no sign information in the fields
+    def fieldType(f: FieldMetadata): DataType =
+      getDataType(f.sqlType, f.typeName, f.precision, f.scale, signed = true, f.fields)
     columnTypeName match {
       case "ARRAY" =>
         if (field.isEmpty) {
           ArrayType(StringType)
         } else {
-          StructuredArrayType(
-            getDataType(
-              field.head.getType,
-              field.head.getTypeName,
-              field.head.getPrecision,
-              field.head.getScale,
-              signed = true, // no sign info in the fields
-              field.head.getFields.asScala.toList),
-            field.head.isNullable)
+          StructuredArrayType(fieldType(field.head), field.head.nullable)
         }
       case "VARIANT" => VariantType
       case "OBJECT" =>
         if (field.isEmpty) {
           MapType(StringType, StringType)
-        } else if (field.size == 2 && field.head.getName.isEmpty) {
+        } else if (FieldMetadata.isStructuredMap(field)) {
           // Map
-          StructuredMapType(
-            getDataType(
-              field.head.getType,
-              field.head.getTypeName,
-              field.head.getPrecision,
-              field.head.getScale,
-              signed = true,
-              field.head.getFields.asScala.toList),
-            getDataType(
-              field(1).getType,
-              field(1).getTypeName,
-              field(1).getPrecision,
-              field(1).getScale,
-              signed = true,
-              field(1).getFields.asScala.toList),
-            field(1).isNullable)
+          StructuredMapType(fieldType(field.head), fieldType(field(1)), field(1).nullable)
         } else {
           // object
-          StructType(
-            field.map(f =>
-              StructField(
-                f.getName,
-                getDataType(
-                  f.getType,
-                  f.getTypeName,
-                  f.getPrecision,
-                  f.getScale,
-                  signed = true,
-                  f.getFields.asScala.toList),
-                f.isNullable)))
+          StructType(field.map(f => StructField(f.name, fieldType(f), f.nullable)))
         }
       case "GEOGRAPHY" => GeographyType
       case "GEOMETRY" => GeometryType
@@ -217,16 +166,15 @@ private[snowpark] object ServerConnection {
   }
 }
 /*
- * A JDBC connection is created automatically with the options Map,
- *  or, alternatively, a JDBC Connection can be passed in jdbcConn
+ * A client session is created automatically with the options Map,
+ *  or, alternatively, a session can be passed in, for example by a stored procedure.
+ *  Snowflake-specific operations go through `sfSession`.
  */
 private[snowpark] class ServerConnection(
     options: Map[String, String],
     val isScalaAPI: Boolean,
-    private val jdbcConn: Option[SnowflakeConnectionV1])
+    providedSession: Option[SnowflakeSession])
     extends Logging {
-
-  val isStoredProc = jdbcConn.isDefined
   // convert all parameter keys to lower case, and only use lower case keys internally.
   private val lowerCaseParameters: Map[String, String] = options.map {
     // scalastyle:off
@@ -234,16 +182,18 @@ private[snowpark] class ServerConnection(
     // scalastyle:on
   }
 
-  val connection: SnowflakeConnectionV1 = jdbcConn.getOrElse {
+  private[snowpark] val sfSession: SnowflakeSession = providedSession.getOrElse {
     val connURL = ServerConnection.connectionString(lowerCaseParameters)
     val connParam = ParameterUtils.jdbcConfig(lowerCaseParameters, isScalaAPI)
-    val connStr = SnowflakeConnectString.parse(connURL, connParam)
-    if (!connStr.isValid) {
-      throw ErrorMessage.MISC_INVALID_CONNECTION_STRING(s"$connStr")
-    }
-    // Identify the client type as Snowpark instead of JDBC.
-    new SnowflakeConnectionV1(new SnowparkSFConnectionHandler(connStr), connURL, connParam)
+    SnowflakeSessions.createClientSession(connURL, connParam)
   }
+
+  val isStoredProc: Boolean = sfSession.isStoredProcedure
+
+  val connection: java.sql.Connection = sfSession.getConnection
+
+  /** Matches errors raised by Snowflake, as opposed to by the client. */
+  private[snowpark] val SnowflakeError = new SnowflakeErrorExtractor(sfSession)
 
   private[snowpark] def close(): Unit =
     if (connection != null) {
@@ -306,7 +256,7 @@ private[snowpark] class ServerConnection(
       statement: Statement,
       parameters: Map[String, Any]): Unit =
     parameters.foreach { entry =>
-      statement.asInstanceOf[SnowflakeStatement].setParameter(entry._1, entry._2)
+      sfSession.setStatementParameter(statement, entry._1, entry._2)
     }
 
   private[snowpark] def isClosed(): Boolean = connection.isClosed
@@ -314,7 +264,7 @@ private[snowpark] class ServerConnection(
   lazy private[snowpark] val telemetry: Telemetry = withValidConnection { new Telemetry(this) }
 
   def getJDBCSessionID: String = withValidConnection {
-    connection.getSessionID
+    sfSession.getSessionId
   }
 
   private[snowpark] def getStringDatum(query: String): String = withValidConnection {
@@ -340,11 +290,13 @@ private[snowpark] class ServerConnection(
     withValidConnection {
       val data = statement.getResultSet
 
-      val schema = ServerConnection.convertResultMetaToAttribute(data.getMetaData)
+      val schema = ServerConnection.convertResultMetaToAttribute(data.getMetaData, sfSession)
       val schemaOption = Some(StructType.fromAttributes(schema))
 
       lazy val geographyOutputFormat = getParameterValue(ParameterUtils.GeographyOutputFormat)
       lazy val geometryOutputFormat = getParameterValue(ParameterUtils.GeometryOutputFormat)
+
+      lazy val resultSetExt = new SnowflakeResultSetExt(data, sfSession)
 
       val iterator = new CloseableIterator[Row] {
         private var _currentRow: Row = _
@@ -358,51 +310,56 @@ private[snowpark] class ServerConnection(
             Row.fromSeqWithSchema(
               schema.zipWithIndex.map { case (attribute, index) =>
                 val resultIndex: Int = index + 1
-                val resultSetExt = SnowflakeResultSetExt(data)
-                if (resultSetExt.isNull(resultIndex)) {
-                  null
-                } else {
-                  attribute.dataType match {
-                    case VariantType => data.getString(resultIndex)
-                    case _: StructuredArrayType | _: StructuredMapType | _: StructType =>
-                      resultSetExt.getObject(resultIndex)
-                    case ArrayType(StringType) => data.getString(resultIndex)
-                    case MapType(StringType, StringType) => data.getString(resultIndex)
-                    case StringType => data.getString(resultIndex)
-                    case _: DecimalType => data.getBigDecimal(resultIndex)
-                    case DoubleType => data.getDouble(resultIndex)
-                    case FloatType => data.getFloat(resultIndex)
-                    case BooleanType => data.getBoolean(resultIndex)
-                    case BinaryType => data.getBytes(resultIndex)
-                    case DateType => data.getDate(resultIndex)
-                    case TimeType => data.getTime(resultIndex)
-                    case ByteType => data.getByte(resultIndex)
-                    case IntegerType => data.getInt(resultIndex)
-                    case LongType => data.getLong(resultIndex)
-                    case TimestampType => data.getTimestamp(resultIndex)
-                    case ShortType => data.getShort(resultIndex)
-                    case DayTimeIntervalType =>
-                      data.getObject(resultIndex, classOf[java.time.Duration])
-                    case YearMonthIntervalType =>
-                      data.getObject(resultIndex, classOf[java.time.Period])
-                    case GeographyType =>
-                      geographyOutputFormat match {
-                        case "GeoJSON" => Geography.fromGeoJSON(data.getString(resultIndex))
+                attribute.dataType match {
+                  case _: StructuredArrayType | _: StructuredMapType | _: StructType =>
+                    resultSetExt.getObject(resultIndex)
+                  case dataType =>
+                    // check the raw value before the typed getter, which would turn a null
+                    // into a default value such as 0 or false
+                    if (data.getObject(resultIndex) == null) {
+                      null
+                    } else {
+                      dataType match {
+                        case VariantType => data.getString(resultIndex)
+                        case ArrayType(StringType) => data.getString(resultIndex)
+                        case MapType(StringType, StringType) => data.getString(resultIndex)
+                        case StringType => data.getString(resultIndex)
+                        case _: DecimalType => data.getBigDecimal(resultIndex)
+                        case DoubleType => data.getDouble(resultIndex)
+                        case FloatType => data.getFloat(resultIndex)
+                        case BooleanType => data.getBoolean(resultIndex)
+                        case BinaryType => data.getBytes(resultIndex)
+                        case DateType => data.getDate(resultIndex)
+                        case TimeType => data.getTime(resultIndex)
+                        case ByteType => data.getByte(resultIndex)
+                        case IntegerType => data.getInt(resultIndex)
+                        case LongType => data.getLong(resultIndex)
+                        case TimestampType => data.getTimestamp(resultIndex)
+                        case ShortType => data.getShort(resultIndex)
+                        case DayTimeIntervalType =>
+                          data.getObject(resultIndex, classOf[java.time.Duration])
+                        case YearMonthIntervalType =>
+                          data.getObject(resultIndex, classOf[java.time.Period])
+                        case GeographyType =>
+                          geographyOutputFormat match {
+                            case "GeoJSON" => Geography.fromGeoJSON(data.getString(resultIndex))
+                            case _ =>
+                              throw ErrorMessage.MISC_UNSUPPORTED_GEOGRAPHY_FORMAT(
+                                geographyOutputFormat)
+                          }
+                        case GeometryType =>
+                          geometryOutputFormat match {
+                            case "GeoJSON" => Geometry.fromGeoJSON(data.getString(resultIndex))
+                            case _ =>
+                              throw ErrorMessage.MISC_UNSUPPORTED_GEOMETRY_FORMAT(
+                                geometryOutputFormat)
+                          }
                         case _ =>
-                          throw ErrorMessage.MISC_UNSUPPORTED_GEOGRAPHY_FORMAT(
-                            geographyOutputFormat)
+                          // ArrayType, StructType, MapType
+                          throw new UnsupportedOperationException(
+                            s"Unsupported type: ${attribute.dataType}")
                       }
-                    case GeometryType =>
-                      geometryOutputFormat match {
-                        case "GeoJSON" => Geometry.fromGeoJSON(data.getString(resultIndex))
-                        case _ =>
-                          throw ErrorMessage.MISC_UNSUPPORTED_GEOMETRY_FORMAT(geometryOutputFormat)
-                      }
-                    case _ =>
-                      // ArrayType, StructType, MapType
-                      throw new UnsupportedOperationException(
-                        s"Unsupported type: ${attribute.dataType}")
-                  }
+                    }
                 }
               },
               schemaOption)
@@ -437,12 +394,12 @@ private[snowpark] class ServerConnection(
       inputStream: InputStream,
       destFileName: String,
       compressData: Boolean): Unit = withValidConnection {
-    connection.uploadStream(stageName, destPrefix, inputStream, destFileName, compressData)
+    sfSession.uploadStream(stageName, destPrefix, inputStream, destFileName, compressData)
   }
 
   def downloadStream(stageName: String, sourceFileName: String, decompress: Boolean): InputStream =
     withValidConnection {
-      connection.downloadStream(stageName, sourceFileName, decompress)
+      sfSession.downloadStream(stageName, sourceFileName, decompress)
     }
 
   // Run the query and return the queryID when the caller doesn't need the ResultSet
@@ -489,9 +446,9 @@ private[snowpark] class ServerConnection(
         setBindingParameters(statement, params)
         setStatementParameters(statement, statementParameters)
         val rs = statement.executeQuery()
-        val queryID = rs.asInstanceOf[SnowflakeResultSet].getQueryID
+        val queryID = sfSession.getQueryId(rs)
         logInfo(s"Execute query [queryID: $queryID] $query")
-        val meta = ServerConnection.convertResultMetaToAttribute(rs.getMetaData)
+        val meta = ServerConnection.convertResultMetaToAttribute(rs.getMetaData, sfSession)
         if (returnIterator) {
           QueryResult(None, Some(resultSetToIterator(statement)._1), meta, queryID)
         } else if (returnRows) {
@@ -598,7 +555,7 @@ private[snowpark] class ServerConnection(
           preparedStatement.addBatch()
         }
         preparedStatement.executeBatch()
-        val queryId = preparedStatement.asInstanceOf[SnowflakeStatement].getQueryID
+        val queryId = sfSession.getQueryId(preparedStatement)
         logInfo(s"Execute query [queryID: $queryId] $query")
         queryId
       } finally {
@@ -630,7 +587,7 @@ private[snowpark] class ServerConnection(
       var statement: PreparedStatement = null
       try {
         statement = connection.prepareStatement(query)
-        ServerConnection.convertResultMetaToAttribute(statement.getMetaData)
+        ServerConnection.convertResultMetaToAttribute(statement.getMetaData, sfSession)
       } catch {
         case e: Exception =>
           logError(s"Failed to analyze schema of query:\n$query")
@@ -656,28 +613,28 @@ private[snowpark] class ServerConnection(
   // to quote the name because JDBC may return the name without quotation,
   // the letter's case needs to be respected.
   def getCurrentDatabase: Option[String] = withValidConnection {
-    val databaseName = if (Utils.isStringEmpty(connection.getSFBaseSession.getDatabase)) {
+    val databaseName = if (Utils.isStringEmpty(sfSession.getDatabase)) {
       val currentDatabaseName = getStringDatum("SELECT CURRENT_DATABASE()")
       if (Utils.isStringEmpty(currentDatabaseName)) {
         throw ErrorMessage.MISC_CANNOT_FIND_CURRENT_DB_OR_SCHEMA("DB", "DB", "DB")
       }
       currentDatabaseName
     } else {
-      connection.getSFBaseSession.getDatabase
+      sfSession.getDatabase
     }
 
     Option(databaseName).map(analyzer.quoteNameWithoutUpperCasing)
   }
 
   def getCurrentSchema: Option[String] = withValidConnection {
-    val schemaName = if (Utils.isStringEmpty(connection.getSFBaseSession.getSchema)) {
+    val schemaName = if (Utils.isStringEmpty(sfSession.getSchema)) {
       val currentSchema = getStringDatum("SELECT CURRENT_SCHEMA()")
       if (Utils.isStringEmpty(currentSchema)) {
         throw ErrorMessage.MISC_CANNOT_FIND_CURRENT_DB_OR_SCHEMA("SCHEMA", "SCHEMA", "SCHEMA")
       }
       currentSchema
     } else {
-      connection.getSFBaseSession.getSchema
+      sfSession.getSchema
     }
     Option(schemaName).map(analyzer.quoteNameWithoutUpperCasing)
   }
@@ -823,7 +780,7 @@ private[snowpark] class ServerConnection(
       statementParameters: Map[String, Any] = Map.empty,
       useStatementParametersForLastQueryOnly: Boolean = false): QueryResult =
     withValidConnection {
-      SnowflakePlan.wrapException(plan) {
+      SnowflakePlan.wrapException(this, plan) {
         val actionID = plan.session.generateNewActionID
         val statementsParameterForLastQuery = statementParameters
         val statementParametersForOthers: Map[String, Any] =
@@ -865,7 +822,7 @@ private[snowpark] class ServerConnection(
       plan: SnowflakePlan,
       mergeBuilder: Option[MergeBuilder] = None): TypedAsyncJob[T] =
     withValidConnection {
-      SnowflakePlan.wrapException(plan) {
+      SnowflakePlan.wrapException(this, plan) {
         if (!plan.supportAsyncMode) {
           throw ErrorMessage.PLAN_CANNOT_EXECUTE_IN_ASYNC_MODE(plan.toString)
         }
@@ -891,8 +848,8 @@ private[snowpark] class ServerConnection(
             ("MULTI_STATEMENT_COUNT" -> plan.queries.size)
           setBindingParameters(statement, bindingParameters)
           setStatementParameters(statement, statementParameters)
-          val rs = statement.asInstanceOf[SnowflakePreparedStatement].executeAsyncQuery()
-          val queryID = rs.asInstanceOf[SnowflakeResultSet].getQueryID
+          val rs = sfSession.executeAsyncQuery(statement)
+          val queryID = sfSession.getQueryId(rs)
           if (actionID <= plan.session.getLastCanceledID) {
             throw ErrorMessage.MISC_QUERY_IS_CANCELLED()
           }
@@ -909,7 +866,7 @@ private[snowpark] class ServerConnection(
     }
 
   private[snowpark] def isDone(queryID: String): Boolean =
-    !QueryStatus.isStillRunning(connection.getSFBaseSession.getQueryStatus(queryID))
+    !sfSession.getQueryStatus(queryID).isStillRunning
 
   private[snowpark] def waitForQueryDone(
       queryID: String,
@@ -920,26 +877,25 @@ private[snowpark] class ServerConnection(
     val retryPattern = Array(1, 1, 2, 3, 4, 8, 10)
     def getSeepTime(retry: Int) = retryPattern(retry.min(retryPattern.length - 1)) * 500
 
-    val session = connection.getSFBaseSession
-    var qs = session.getQueryStatus(queryID)
+    var qs = sfSession.getQueryStatus(queryID)
     var retry = 0
     var lastLogTime = 0
     var totalWaitTime = 0
-    while (QueryStatus.isStillRunning(qs) &&
+    while (qs.isStillRunning &&
       totalWaitTime + getSeepTime(retry + 1) < maxWaitTimeInSeconds * 1000) {
       Thread.sleep(getSeepTime(retry))
       totalWaitTime = totalWaitTime + getSeepTime(retry)
-      qs = session.getQueryStatus(queryID)
+      qs = sfSession.getQueryStatus(queryID)
       retry = retry + 1
       if (totalWaitTime - lastLogTime > 60 * 1000 || lastLogTime == 0) {
         logWarning(
           s"Checking the query status for $queryID at ${LocalDateTime.now()}," +
-            s" the current status is $qs.")
+            s" the current status is ${qs.name}.")
         lastLogTime = totalWaitTime
       }
     }
-    if (QueryStatus.isStillRunning(qs)) {
-      throw ErrorMessage.PLAN_QUERY_IS_STILL_RUNNING(queryID, qs.toString, totalWaitTime / 1000)
+    if (qs.isStillRunning) {
+      throw ErrorMessage.PLAN_QUERY_IS_STILL_RUNNING(queryID, qs.name, totalWaitTime / 1000)
     }
     qs
   }
@@ -970,14 +926,14 @@ private[snowpark] class ServerConnection(
       maxWaitTimeInSecond: Long,
       plan: Option[SnowflakePlan]): (Iterator[Row], StructType) =
     withValidConnection {
-      SnowflakePlan.wrapException(plan.toSeq: _*) {
+      SnowflakePlan.wrapException(this, plan.toSeq: _*) {
         val statement = connection.createStatement()
         setStatementParameters(statement, getStatementParameters())
         // get last result set
         try {
           // Wait for the query done.
           waitForQueryDone(queryID, maxWaitTimeInSecond)
-          val queryIDs = connection.getChildQueryIds(queryID)
+          val queryIDs = sfSession.getChildQueryIds(queryID)
           val lastQueryId = queryIDs.last
           statement.executeQuery(Query.resultScanQuery(lastQueryId).sql)
           val placeholders = mutable.HashMap.empty[String, String]
@@ -1004,11 +960,8 @@ private[snowpark] class ServerConnection(
       skipActiveRead: Boolean = false,
       defaultValue: Option[String] = None): String = withValidConnection {
     // Step 1:
-    val param = connection.getSFBaseSession.getOtherParameter(parameterName.toUpperCase())
-    var result: String = null
-    if (param != null) {
-      result = param.toString
-    } else if (!skipActiveRead) {
+    var result: String = sfSession.getSessionParameter(parameterName.toUpperCase())
+    if (result == null && !skipActiveRead) {
       // Step 2:
       // This rarely happens and usually indicates bug during parameter reading, so logging an info.
       // Most parameter reading should be done in Session.getOtherParameter
@@ -1053,7 +1006,7 @@ private[snowpark] class ServerConnection(
       try {
         thunk
       } catch {
-        case e: SnowflakeReauthenticationRequest =>
+        case e: Exception if sfSession.isReauthenticationRequest(e) =>
           // can't report via telemetry since no connection
           throw ErrorMessage.MISC_SESSION_EXPIRED(e.getMessage)
         case e: Exception =>
@@ -1063,159 +1016,98 @@ private[snowpark] class ServerConnection(
     }
 }
 
-private[snowflake] object SnowflakeResultSetExt {
-  def apply(data: ResultSet): SnowflakeResultSetExt =
-    data match {
-      case sfResultSet: SnowflakeResultSetV1 => new SnowflakeResultSetExt(sfResultSet)
-      case other =>
-        throw new IllegalArgumentException(
-          s"Unsupported JDBC ResultSet Object: ${other.getClass.getSimpleName}")
-    }
-}
-// Extends the Snowflake ResultSet to access private fields
-private[snowflake] class SnowflakeResultSetExt(data: SnowflakeResultSetV1) {
-  // used by structured types
-  // the baseResultSet is not always SFArrowResultSet
-  lazy val baseResultSet: SFBaseResultSet = {
-    val sfResultSet = data.asInstanceOf[SnowflakeBaseResultSet]
-    val baseResultSetField =
-      classOf[SnowflakeBaseResultSet].getDeclaredField("sfBaseResultSet")
-    baseResultSetField.setAccessible(true)
-    baseResultSetField.get(sfResultSet).asInstanceOf[SFBaseResultSet]
-  }
-
-  lazy val arrowResultSet: SFArrowResultSet =
-    baseResultSet.asInstanceOf[SFArrowResultSet]
-
-  private def getObjectInternal(index: Int): Any = {
-    SnowflakeUtil.mapSFExceptionToSQLException(() => baseResultSet.getObject(index))
-  }
-
-  def isNull(index: Int): Boolean =
-    getObjectInternal(index) == null
+/**
+ * Reads a structured column through the session as plain JDK values and converts them to Snowpark
+ * values. The conversion is the same for every driver and for clients and stored procedures alike;
+ * it depends only on the declared type of the column and on the JDK values the session returns (see
+ * [[SnowflakeSession.getStructuredObject]]), never on the class of a collection:
+ *
+ *   - ARRAY: an `ArrayBuffer` when it is the column's value, an `Array` when it is nested in
+ *     another structured value. `Row.getSeq` and `Row.getAs` accept both.
+ *   - MAP: a Scala `Map`.
+ *   - OBJECT: a `Row` with one value per declared field, in declaration order, each matched to its
+ *     field by name.
+ *   - untyped ARRAY and OBJECT, and VARIANT: the JSON text.
+ *   - NUMBER: a `Long` for a scale-0 number that is declared BIGINT, otherwise the `BigDecimal`.
+ */
+private[snowflake] class SnowflakeResultSetExt(data: ResultSet, session: SnowflakeSession) {
 
   def getObject(index: Int): Any = {
     val meta = data.getMetaData
-    // convert meta to field meta
-    val field = new FieldMetadata(
-      meta.getColumnName(index),
-      meta.getColumnTypeName(index),
-      meta.getColumnType(index),
-      true,
-      0,
-      0,
-      0,
-      false,
-      null,
-      meta
-        .asInstanceOf[SnowflakeResultSetMetaData]
-        .getColumnFields(index))
-    convertToSnowparkValue(getObjectInternal(index), field)
+    val field = FieldMetadata(
+      name = meta.getColumnName(index),
+      typeName = meta.getColumnTypeName(index),
+      sqlType = meta.getColumnType(index),
+      fields = session.getColumnFields(meta, index))
+    SnowflakeResultSetExt.convert(session.getStructuredObject(data, index), field, nested = false)
   }
+}
 
-  private def convertToSnowparkValue(value: Any, meta: FieldMetadata): Any = {
-    meta.getTypeName match {
-      // semi structured
-      case "ARRAY" if meta.getFields.isEmpty => value.toString
-      // structured array
-      case "ARRAY" if meta.getFields.size() == 1 =>
-        value match {
-          case arr: util.ArrayList[_] => // for JDBC older than 3.20.0
-            arr.toArray
-              .map(v => convertToSnowparkValue(v, meta.getFields.get(0)))
-          case arr: StructObjectWrapper => // for JDBC 3.21.0+
-            arr.getObject
-              .asInstanceOf[JsonStringArrayList[_]]
-              .asScala
-              .map(v => convertToSnowparkValue(v, meta.getFields.get(0)))
-          case _ =>
-            throw new IllegalArgumentException(
-              s"Unsupported Structured Array Type: ${value.getClass.getSimpleName}");
-        }
+private[snowflake] object SnowflakeResultSetExt {
 
-      // semi-structured
-      case "OBJECT" if meta.getFields.isEmpty => value.toString
-      // structured map, Map type has two fields, and both field names are empty
-      case "OBJECT" if meta.getFields.size() == 2 && meta.getFields.get(0).getName.isEmpty =>
-        value match {
-          // nested structured maps are JsonStringArrayValues
-          case subMap: JsonStringArrayList[_] =>
-            subMap.asScala.map { case mapValue: JsonStringHashMap[_, _] =>
-              convertToSnowparkValue(mapValue.get("key"), meta.getFields.get(0)) ->
-                convertToSnowparkValue(mapValue.get("value"), meta.getFields.get(1))
-            }.toMap
-          case map: util.HashMap[_, _] =>
-            map.asScala.map { case (key, value) =>
-              convertToSnowparkValue(key, meta.getFields.get(0)) ->
-                convertToSnowparkValue(value, meta.getFields.get(1))
-            }.toMap
-          case map: StructObjectWrapper => // for JDBC 3.21.0 +
-            map.getObject
-              .asInstanceOf[util.HashMap[_, _]]
-              .asScala
-              .map { case (key, value) =>
-                convertToSnowparkValue(key, meta.getFields.get(0)) ->
-                  convertToSnowparkValue(value, meta.getFields.get(1))
-              }
-              .toMap
-        }
-      // object, object's field name can't be empty
-      case "OBJECT" if value.isInstanceOf[StructObjectWrapper] =>
-        value.asInstanceOf[StructObjectWrapper].getObject match {
-          case arrowSqlInput: ArrowSqlInput =>
-            convertToSnowparkValue(arrowSqlInput.getInput, meta)
-          case map: java.util.Map[String, _] =>
-            Row.fromMap(
-              map.asScala.toList
-                .zip(meta.getFields.asScala)
-                .map { case ((key, value), metadata) =>
-                  key -> convertToSnowparkValue(value, metadata)
-                }
-                .toMap)
-        }
-      case "OBJECT" => // JDBC older than 3.20.0
-        value match {
-          case arrowSqlInput: ArrowSqlInput =>
-            convertToSnowparkValue(arrowSqlInput.getInput, meta)
-          case map: java.util.Map[String, _] =>
-            Row.fromMap(
-              map.asScala.toList
-                .zip(meta.getFields.asScala)
-                .map { case ((key, value), metadata) =>
-                  key -> convertToSnowparkValue(value, metadata)
-                }
-                .toMap)
-        }
-
-      case "NUMBER" if meta.getType == java.sql.Types.BIGINT =>
-        value match {
-          case str: String => str.toLong // number key in structured map
-          case bd: java.math.BigDecimal => bd.toBigInteger.longValue()
-        }
-      case "DOUBLE" | "BOOLEAN" | "BINARY" | "NUMBER" => value
-      case "VARCHAR" | "VARIANT" => value.toString // Text to String
-      case "INTERVAL_DAY_TIME" =>
-        val nanos = value.asInstanceOf[Long]
-        val sign = java.lang.Long.signum(nanos)
-        val abs = Math.abs(nanos)
-        val d = java.time.Duration.ofSeconds(abs / 1000000000L, abs % 1000000000L)
-        if (sign < 0) d.negated() else d
-      case "INTERVAL_YEAR_MONTH" =>
-        val months = value.asInstanceOf[Number].intValue()
-        java.time.Period.of(months / 12, months % 12, 0)
-      case "DATE" =>
-        arrowResultSet.convertToDate(value, null)
-      case "TIME" =>
-        arrowResultSet.convertToTime(value, meta.getScale)
-      case _
-          if meta.getType == java.sql.Types.TIMESTAMP ||
-            meta.getType == java.sql.Types.TIMESTAMP_WITH_TIMEZONE =>
-        val columnSubType = meta.getType
-        val columnType = ColumnTypeHelper
-          .getColumnType(columnSubType, arrowResultSet.getSession)
-        arrowResultSet.convertToTimestamp(value, columnType, columnSubType, null, meta.getScale)
-      case _ =>
-        throw new UnsupportedOperationException(s"Unsupported type: ${meta.getTypeName}")
+  private[snowflake] def convert(value: Any, meta: FieldMetadata, nested: Boolean): Any = {
+    lazy val fields = meta.fields
+    if (value == null) {
+      null
+    } else {
+      meta.typeName match {
+        // semi structured
+        case "ARRAY" | "OBJECT" if fields.isEmpty => value.toString
+        // structured array
+        case "ARRAY" =>
+          val elements = new ArrayBuffer[Any]()
+          value.asInstanceOf[java.util.List[_]].asScala.foreach { element =>
+            elements += convert(element, fields.head, nested = true)
+          }
+          if (nested) elements.toArray else elements
+        // structured map: two unnamed fields, the key and value
+        case "OBJECT" if FieldMetadata.isStructuredMap(fields) =>
+          val entries = value.asInstanceOf[java.util.Map[Any, Any]].asScala
+          def convertEntry(entry: (Any, Any)): (Any, Any) =
+            convert(entry._1, fields.head, nested = true) ->
+              convert(entry._2, fields(1), nested = true)
+          // Nested maps keep the session's entry order; on Scala 2.12 mapping the top-level map
+          // through the mutable map reorders it, and released output depends on both.
+          if (nested) entries.toSeq.map(convertEntry).toMap
+          else entries.map(convertEntry).toMap
+        // object: a Row with the declared fields, matched by name; a field the value lacks is null
+        case "OBJECT" =>
+          val values = value.asInstanceOf[java.util.Map[String, _]]
+          Row.fromMap(
+            fields.map(f => f.name -> convert(values.get(f.name), f, nested = true)).toMap)
+        case "NUMBER" if meta.sqlType == java.sql.Types.BIGINT =>
+          value match {
+            case str: String => str.toLong // number key in structured map
+            case bd: java.math.BigDecimal => bd.toBigInteger.longValue()
+            case n: Number => n.longValue()
+          }
+        case "DOUBLE" | "FLOAT" | "REAL" | "BOOLEAN" | "BINARY" | "NUMBER" => value
+        case "VARCHAR" | "VARIANT" => value.toString
+        case "INTERVAL_DAY_TIME" =>
+          value match {
+            case duration: java.time.Duration => duration
+            case _ =>
+              val nanos = value.asInstanceOf[Number].longValue()
+              val sign = java.lang.Long.signum(nanos)
+              val abs = Math.abs(nanos)
+              val d = java.time.Duration.ofSeconds(abs / 1000000000L, abs % 1000000000L)
+              if (sign < 0) d.negated() else d
+          }
+        case "INTERVAL_YEAR_MONTH" =>
+          value match {
+            case period: java.time.Period => period
+            case _ =>
+              val months = value.asInstanceOf[Number].intValue()
+              java.time.Period.of(months / 12, months % 12, 0)
+          }
+        case "DATE" | "TIME" => value
+        case _
+            if meta.sqlType == java.sql.Types.TIMESTAMP ||
+              meta.sqlType == java.sql.Types.TIMESTAMP_WITH_TIMEZONE =>
+          value
+        case _ =>
+          throw new UnsupportedOperationException(s"Unsupported type: ${meta.typeName}")
+      }
     }
   }
 }

@@ -74,3 +74,43 @@ sbt +package
 Snowpark triggers all Java tests from Scala test suite `JavaAPISuite`. 
 So everytime when adding a new Java test suite, please update `JavaAPISuite` to trigger it,
 otherwise, that new Java test suite will be ignored.
+
+### JDBC driver versions
+
+`jdbcVersionExact` in `build.sbt` is the only hand-edited production JDBC version. It is the JDBC 4.x
+driver in the published POM, in the client distribution, and for the Java stored-procedure exact
+runtime, and it is what `Jdbc4Session` is compiled against. `Jdbc4Session` is the only JDBC 4.x
+implementation of Snowpark's internal `SnowflakeSession` trait: it uses `java.sql` and the driver's
+public `net.snowflake.client.api` package, with no reflection and no driver internals, and it needs
+4.4.2 or later. JDBC 3.27.1 (`jdbcVersion`) is kept only to compile `Jdbc3Session`, the fallback for
+clients and legacy stored-procedure runtimes that still run on JDBC 3.x, and to run the root
+project's tests. It lives in the hidden `jdbc3-legacy` configuration and is never published or
+placed on a production classpath. Fat jars never contain a JDBC driver.
+
+- `sbt jdbc4Compat/test` runs Snowpark on a classpath with only the exact driver, and checks the
+  published POM and the packaged `META-INF/snowflake/snowpark-exact-runtime.properties`.
+- `scripts/exact-runtime-metadata.sh [OUTPUT_FILE]` (or `sbt printExactRuntimeMetadata`) prints
+  `JDBC_GAV` and `JDBC_SHA256` for packaging automation that pairs a Snowpark build with its
+  driver.
+- To validate an unreleased driver locally (local-only; never for a release), do **not** install it
+  into `~/.m2`: a locally built snapshot there has the JDBC *build* POM, which pulls in hundreds of
+  internal transitive jars and changes Snowpark's own dependency versions, so the result is not
+  representative. Instead use `scripts/install-local-jdbc.sh` (requires Python 3.8+) to put the jar
+  and JDBC's `public_pom.xml` (`FIPS/public_pom.xml` with `--fips`) in an isolated repository, then
+  run sbt:
+
+  ```bash
+  scripts/install-local-jdbc.sh --repo "$REPO" --version 4.4.2-SNAPSHOT \
+    --jar /path/to/snowflake-jdbc.jar --pom /path/to/snowflake-jdbc/public_pom.xml
+  sbt clean jdbc4Compat/clean
+  sbt -Dsnowpark.jdbcVersionExact=4.4.2-SNAPSHOT -Dmaven.repo.local="$REPO" \
+    "++ 2.12.20 jdbc4Compat/test" "++ 2.13.16 jdbc4Compat/test"
+  ```
+
+  Run `sbt clean jdbc4Compat/clean` whenever `snowpark.jdbcVersionExact` or the repository changes;
+  otherwise either project can reuse a stale dependency resolution. The override requires an
+  explicit `-Dmaven.repo.local` (the build rejects `~/.m2/repository`), does not change the default
+  in `build.sbt`, and every release publishing task (`publish`, `publishSigned`,
+  `publishLocalSigned`) fails with it set.
+  `scripts/test-install-local-jdbc.sh` and `scripts/test-publish-override-guard.sh` test the script
+  and these guards.
