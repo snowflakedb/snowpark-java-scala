@@ -72,15 +72,15 @@ check_install() { # name, artifact, placeholder, version, layout, extra args...
   grep -q '^sha256: [0-9a-f]\{64\}$' "$tmp/$name.out" || fail "$name: no sha256 reported"
 }
 
-check_install multiline snowflake-jdbc "PLACEHOLDER" 4.4.2-SNAPSHOT plain
+check_install multiline snowflake-jdbc "PLACEHOLDER" 4.4.3-SNAPSHOT plain
 for layout in same-line-comments-both multiline-comment namespaced; do
-  check_install "$layout" snowflake-jdbc "PLACEHOLDER" 4.4.2-SNAPSHOT "$layout"
+  check_install "$layout" snowflake-jdbc "PLACEHOLDER" 4.4.3-SNAPSHOT "$layout"
 done
-check_install comment snowflake-jdbc "PLACEHOLDER" 4.4.2-SNAPSHOT comment-before-version
+check_install comment snowflake-jdbc "PLACEHOLDER" 4.4.3-SNAPSHOT comment-before-version
 grep -q '<!-- <version>COMMENT</version> must not be treated' \
-  "$tmp/comment-repo/net/snowflake/snowflake-jdbc/4.4.2-SNAPSHOT/snowflake-jdbc-4.4.2-SNAPSHOT.pom" ||
+  "$tmp/comment-repo/net/snowflake/snowflake-jdbc/4.4.3-SNAPSHOT/snowflake-jdbc-4.4.3-SNAPSHOT.pom" ||
   fail "XML comment was modified"
-check_install fips snowflake-jdbc-fips "99.99.99" 4.4.2-SNAPSHOT plain --fips
+check_install fips snowflake-jdbc-fips "99.99.99" 4.4.3-SNAPSHOT plain --fips
 
 # A dependency artifactId must not make a POM with the wrong project artifactId pass validation.
 write_pom snowflake-jdbc X plain |
@@ -112,7 +112,7 @@ if "$script" --repo "$tmp/parent-repo" --version 1 --jar "$tmp/driver.jar" --pom
 fi
 
 # XML/path metacharacters in a version are rejected instead of producing malformed coordinates.
-if "$script" --repo "$tmp/unsafe-repo" --version '4.4.2&bad' --jar "$tmp/driver.jar" \
+if "$script" --repo "$tmp/unsafe-repo" --version '4.4.3&bad' --jar "$tmp/driver.jar" \
   --pom "$tmp/multiline.pom" > /dev/null 2>&1; then
   fail "unsafe version was accepted"
 fi

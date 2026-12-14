@@ -29,7 +29,7 @@ private[snowpark] object SnowflakeSessions {
 
   // The first JDBC 4.x release with the public APIs that `Jdbc4Session` uses: structured values,
   // error classification and the client application identity.
-  val MinimumJdbc4Version = "4.4.2"
+  val MinimumJdbc4Version = "4.4.3"
 
   private def loadClass(name: String): Option[Class[_]] =
     try Some(Class.forName(name, false, getClass.getClassLoader))

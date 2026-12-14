@@ -82,7 +82,7 @@ driver in the published POM, in the client distribution, and for the Java stored
 runtime, and it is what `Jdbc4Session` is compiled against. `Jdbc4Session` is the only JDBC 4.x
 implementation of Snowpark's internal `SnowflakeSession` trait: it uses `java.sql` and the driver's
 public `net.snowflake.client.api` package, with no reflection and no driver internals, and it needs
-4.4.2 or later. JDBC 3.27.1 (`jdbcVersion`) is kept only to compile `Jdbc3Session`, the fallback for
+4.4.3 or later. JDBC 3.27.1 (`jdbcVersion`) is kept only to compile `Jdbc3Session`, the fallback for
 clients and legacy stored-procedure runtimes that still run on JDBC 3.x, and to run the root
 project's tests. It lives in the hidden `jdbc3-legacy` configuration and is never published or
 placed on a production classpath. Fat jars never contain a JDBC driver.
@@ -100,10 +100,10 @@ placed on a production classpath. Fat jars never contain a JDBC driver.
   run sbt:
 
   ```bash
-  scripts/install-local-jdbc.sh --repo "$REPO" --version 4.4.2-SNAPSHOT \
+  scripts/install-local-jdbc.sh --repo "$REPO" --version 4.4.3-SNAPSHOT \
     --jar /path/to/snowflake-jdbc.jar --pom /path/to/snowflake-jdbc/public_pom.xml
   sbt clean jdbc4Compat/clean
-  sbt -Dsnowpark.jdbcVersionExact=4.4.2-SNAPSHOT -Dmaven.repo.local="$REPO" \
+  sbt -Dsnowpark.jdbcVersionExact=4.4.3-SNAPSHOT -Dmaven.repo.local="$REPO" \
     "++ 2.12.20 jdbc4Compat/test" "++ 2.13.16 jdbc4Compat/test"
   ```
 
