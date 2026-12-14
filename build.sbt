@@ -82,9 +82,9 @@ lazy val javadocSettings = inConfig(Javadoc)(Defaults.configSettings) ++ Seq(
 // JDBC driver versions
 //
 // `jdbcVersionExact` is the ONLY hand-edited production JDBC version. It is a JDBC 4.x release with
-// the public APIs that Jdbc4Session uses (SnowflakeResultSet.getStructuredValue,
-// SnowflakeSQLException.isReauthenticationRequired and the internalApplicationName /
-// internalApplicationVersion connection properties: 4.4.3 or later). It selects the driver for
+// the public APIs that Jdbc4Session uses (SnowflakeResultSet.getStructuredValue and the
+// internalApplicationName / internalApplicationVersion connection properties: 4.4.3 or later). It
+// selects the driver for
 //   * the published Snowpark POM (the one and only net.snowflake:snowflake-jdbc dependency),
 //   * the regular Java/Scala client distribution (the bundle's lib/ directory),
 //   * the compile classpath of Jdbc4Session, which is compiled against the driver's public

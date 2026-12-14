@@ -73,8 +73,6 @@ class Jdbc4CompatSuite extends AnyFunSuite {
       "net.snowflake.client.api.resultset.SnowflakeResultSet",
       "getStructuredValue",
       classOf[String])
-    method("net.snowflake.client.api.exception.SnowflakeSQLException", "isDriverInternalError")
-    method("net.snowflake.client.api.exception.SnowflakeSQLException", "isReauthenticationRequired")
     method(
       "net.snowflake.client.api.connection.SnowflakeConnection",
       "getSessionParameter",

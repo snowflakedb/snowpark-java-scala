@@ -38,6 +38,10 @@ import scala.collection.JavaConverters._
  * and nothing else: no driver internals, no reflection and no session or factory provided by the
  * driver. The connection stays owned by its creator, which closes it; this class never does.
  *
+ * There is one deliberate, narrow exception to "public only": [[isReauthenticationRequest]]
+ * recognizes the driver's internal `SnowflakeReauthenticationRequest` by the name of that class in
+ * the exception's class hierarchy, as JDBC 3.x does by type. See [[isReauthenticationRequest]].
+ *
  * Driver objects are reached through [[java.sql.Wrapper#unwrap]], which a connection, statement,
  * result set or metadata object that already implements the driver interface answers with itself.
  * Failures are the driver's own and are not translated.
@@ -126,8 +130,25 @@ private[snowpark] final class Jdbc4Session(
   override def isSnowflakeError(error: Throwable): Boolean =
     error.isInstanceOf[SnowflakeSQLException]
 
+  /**
+   * Whether `error` is the driver's `SnowflakeReauthenticationRequest`, or a subclass of it, as
+   * `Jdbc3Session` matches by type. This preserves the JDBC 3.x behavior, which depends on the type
+   * the driver raises and not on the vendor code: a plain `SnowflakeSQLException` with code 390112,
+   * or with any code the driver reauthenticates on, is NOT a reauthentication request. The driver's
+   * public getters cannot tell the two apart, because the driver can build the same response either
+   * as that type or as a plain exception.
+   *
+   * `SnowflakeReauthenticationRequest` is not public API (`net.snowflake.client.internal.jdbc`), so
+   * it is neither imported nor loaded. This is the only exception to this class's public-API-only
+   * design: `error` must first be the public `SnowflakeSQLException`, and then the check walks its
+   * superclass chain comparing class names, with no `Class.forName`, no reflected calls and no
+   * fallback to the error code. If a driver release renames or moves that class, this stops
+   * matching (it fails closed to "not a reauthentication request"); the test
+   * `Jdbc4ReauthenticationSuite` runs against the real driver class to catch that.
+   */
   override def isReauthenticationRequest(error: Throwable): Boolean = error match {
-    case e: SnowflakeSQLException => e.isReauthenticationRequired
+    case e: SnowflakeSQLException =>
+      hasSuperclassNamed(e.getClass, ReauthenticationRequestClassName)
     case _ => false
   }
 }
@@ -187,6 +208,19 @@ private[snowpark] object Jdbc4Session {
   /** The session of a stored-procedure call, on the connection the runtime created. */
   def forStoredProcedure(connection: Connection): SnowflakeSession =
     new Jdbc4Session(connection, isStoredProcedure = true)
+
+  /**
+   * The internal driver class that `isReauthenticationRequest` matches by name. Present in the
+   * published driver as `net.snowflake.client.internal.jdbc.SnowflakeReauthenticationRequest`, a
+   * public subclass of `SnowflakeSQLException`.
+   */
+  private[snowpark] val ReauthenticationRequestClassName =
+    "net.snowflake.client.internal.jdbc.SnowflakeReauthenticationRequest"
+
+  /** Whether `cls` or one of its superclasses has exactly the name `name`. */
+  @scala.annotation.tailrec
+  private def hasSuperclassNamed(cls: Class[_], name: String): Boolean =
+    cls != null && (cls.getName == name || hasSuperclassNamed(cls.getSuperclass, name))
 
   private def unwrapOrFail[T](wrapper: Wrapper, iface: Class[T]): T =
     if (iface.isInstance(wrapper)) {

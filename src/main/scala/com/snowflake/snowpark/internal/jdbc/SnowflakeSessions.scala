@@ -22,13 +22,12 @@ private[snowpark] object SnowflakeSessions {
   private val Jdbc4ConnectionInterface = "net.snowflake.client.api.connection.SnowflakeConnection"
   private val Jdbc4DriverClass = "net.snowflake.client.api.driver.SnowflakeDriver"
   private val Jdbc4ResultSetInterface = "net.snowflake.client.api.resultset.SnowflakeResultSet"
-  private val Jdbc4ExceptionClass = "net.snowflake.client.api.exception.SnowflakeSQLException"
 
   // What identifies a JDBC 3.x connection.
   private val Jdbc3ConnectionClass = "net.snowflake.client.jdbc.SnowflakeConnectionV1"
 
-  // The first JDBC 4.x release with the public APIs that `Jdbc4Session` uses: structured values,
-  // error classification and the client application identity.
+  // The first JDBC 4.x release with the public APIs that `Jdbc4Session` uses: structured values and
+  // the client application identity.
   val MinimumJdbc4Version = "4.4.3"
 
   private def loadClass(name: String): Option[Class[_]] =
@@ -52,10 +51,9 @@ private[snowpark] object SnowflakeSessions {
     loadClass(Jdbc4DriverClass).isDefined && loadClass(Jdbc4ConnectionInterface).isDefined
 
   // The JDBC 4.x classes that Jdbc4Session needs exist in every release that has the API at all,
-  // except for the members added in MinimumJdbc4Version; check one of each kind.
+  // except for the members added in MinimumJdbc4Version; probe the structured-value getter.
   private def requireJdbc4Version(): Unit =
-    if (!hasMethod(Jdbc4ResultSetInterface, "getStructuredValue", classOf[Int]) ||
-      !hasMethod(Jdbc4ExceptionClass, "isReauthenticationRequired")) {
+    if (!hasMethod(Jdbc4ResultSetInterface, "getStructuredValue", classOf[Int])) {
       throw new IllegalStateException(
         s"Snowpark needs Snowflake JDBC driver $MinimumJdbc4Version or later, but the JDBC 4.x " +
           "driver on the class path lacks the public APIs it uses.")

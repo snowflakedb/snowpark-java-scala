@@ -171,19 +171,6 @@ class Jdbc4SessionSuite extends AnyFunSuite {
     assert(!session.isSnowflakeError(new RuntimeException("other")))
   }
 
-  test("reauthentication requests are the driver's isReauthenticationRequired") {
-    val session = Jdbc4Session.forStoredProcedure(driverConnection().instance)
-    val expired = new SnowflakeSQLException("expired") {
-      override def isReauthenticationRequired: Boolean = true
-    }
-    assert(session.isReauthenticationRequest(expired))
-    // 390112 (session expired) is one of the driver's reauthentication codes; 2003 is not
-    assert(session.isReauthenticationRequest(new SnowflakeSQLException("x", "08001", 390112)))
-    assert(!session.isReauthenticationRequest(new SnowflakeSQLException("x", "42000", 2003)))
-    assert(!session.isReauthenticationRequest(new SQLException("plain")))
-    assert(!session.isReauthenticationRequest(new RuntimeException("other")))
-  }
-
   // ---- the client application identity ----
 
   test("a client logs in as Snowpark with the driver's internal application properties") {
@@ -357,10 +344,16 @@ class Jdbc4SessionSuite extends AnyFunSuite {
   }
 
   test("Jdbc4Session uses public driver APIs only: no internals, no reflection, no factories") {
+    // The single, documented exception: the class name that isReauthenticationRequest compares.
+    val allowedName = Jdbc4Session.ReauthenticationRequestClassName
+    assert(allowedName == "net.snowflake.client.internal.jdbc.SnowflakeReauthenticationRequest")
     val forbidden = Seq(
       "net/snowflake/client/internal",
+      "net.snowflake.client.internal",
       "net/snowflake/client/jdbc",
+      "net.snowflake.client.jdbc",
       "net/snowflake/client/core",
+      "net.snowflake.client.core",
       "java/lang/reflect",
       "setAccessible",
       "forName",
@@ -369,9 +362,11 @@ class Jdbc4SessionSuite extends AnyFunSuite {
     Seq(
       "com.snowflake.snowpark.internal.jdbc4.Jdbc4Session",
       "com.snowflake.snowpark.internal.jdbc4.Jdbc4Session$").foreach { name =>
-      val bytes = classBytes(name)
+      val bytes = classBytes(name).replace(allowedName, "")
       forbidden.foreach(f => assert(!bytes.contains(f), s"$name mentions $f"))
     }
+    // the compared name is a plain string in the class files, not a class reference
+    assert(classBytes("com.snowflake.snowpark.internal.jdbc4.Jdbc4Session$").contains(allowedName))
     assert(
       classBytes("com.snowflake.snowpark.internal.jdbc4.Jdbc4Session").contains(
         "net/snowflake/client/api/connection/SnowflakeConnection"))
