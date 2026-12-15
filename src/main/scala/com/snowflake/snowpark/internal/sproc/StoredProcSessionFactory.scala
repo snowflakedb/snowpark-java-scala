@@ -22,7 +22,7 @@ private[snowpark] object StoredProcSessionFactory {
   /**
    * Creates the Snowpark [[Session]] of a stored-procedure call on `connection`, a connection the
    * runtime created. Snowpark selects the implementation from the connection: a JDBC 4.x connection
-   * is wrapped in `Jdbc4Session`, which needs Snowflake JDBC 4.4.3 or later, and a JDBC 3.x
+   * is wrapped in `Jdbc4Session`, which needs Snowflake JDBC 4.5.0 or later, and a JDBC 3.x
    * connection in `Jdbc3Session`.
    *
    * The connection must implement, or [[java.sql.Wrapper#unwrap unwrap]] to, the driver's own
@@ -32,7 +32,7 @@ private[snowpark] object StoredProcSessionFactory {
    * @throws IllegalArgumentException
    *   if `connection` is null or is not a Snowflake JDBC connection that Snowpark supports.
    * @throws IllegalStateException
-   *   if `connection` is a JDBC 4.x connection from a driver older than 4.4.3.
+   *   if `connection` is a JDBC 4.x connection from a driver older than 4.5.0.
    */
   def fromJdbcConnection(connection: Connection): Session = {
     require(connection != null, "connection must not be null")

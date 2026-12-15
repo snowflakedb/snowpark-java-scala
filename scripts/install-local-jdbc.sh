@@ -11,7 +11,7 @@
 #   scripts/install-local-jdbc.sh --repo DIR --version VERSION --jar JAR --pom PUBLIC_POM [--fips]
 #
 #   --repo DIR       new or existing isolated repository directory (must not be ~/.m2/repository)
-#   --version V      version to install as, e.g. 4.4.3-SNAPSHOT
+#   --version V      version to install as, e.g. 4.5.0-SNAPSHOT
 #   --jar JAR        the driver jar (snowflake-jdbc.jar, or the FIPS jar with --fips)
 #   --pom PUBLIC_POM public_pom.xml (FIPS/public_pom.xml with --fips) from the JDBC repository
 #   --fips           install as snowflake-jdbc-fips

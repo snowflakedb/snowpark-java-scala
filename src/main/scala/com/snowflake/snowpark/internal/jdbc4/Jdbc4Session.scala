@@ -34,7 +34,7 @@ import scala.collection.JavaConverters._
  * [[SnowflakeSession]] on any Snowflake JDBC 4.x [[java.sql.Connection]], for clients and for
  * stored procedures alike. It is the only JDBC 4.x implementation.
  *
- * It uses `java.sql` and the driver's public `net.snowflake.client.api` package (4.4.3 or later)
+ * It uses `java.sql` and the driver's public `net.snowflake.client.api` package (4.5.0 or later)
  * and nothing else: no driver internals, no reflection and no session or factory provided by the
  * driver. The connection stays owned by its creator, which closes it; this class never does.
  *

@@ -82,7 +82,7 @@ driver in the published POM, in the client distribution, and for the Java stored
 runtime, and it is what `Jdbc4Session` is compiled against. `Jdbc4Session` is the only JDBC 4.x
 implementation of Snowpark's internal `SnowflakeSession` trait: it uses `java.sql` and the driver's
 public `net.snowflake.client.api` package, with no reflection and no driver internals, and it needs
-4.4.3 or later. The one exception is reauthentication: to keep the JDBC 3.x behavior of matching the
+4.5.0 or later. The one exception is reauthentication: to keep the JDBC 3.x behavior of matching the
 driver's `SnowflakeReauthenticationRequest` type (and its subclasses, not a vendor code), it compares
 the name `net.snowflake.client.internal.jdbc.SnowflakeReauthenticationRequest` against the class
 hierarchy of a public `SnowflakeSQLException`. That class is internal to the driver and is neither
@@ -105,10 +105,10 @@ placed on a production classpath. Fat jars never contain a JDBC driver.
   run sbt:
 
   ```bash
-  scripts/install-local-jdbc.sh --repo "$REPO" --version 4.4.3-SNAPSHOT \
+  scripts/install-local-jdbc.sh --repo "$REPO" --version 4.5.0-SNAPSHOT \
     --jar /path/to/snowflake-jdbc.jar --pom /path/to/snowflake-jdbc/public_pom.xml
   sbt clean jdbc4Compat/clean
-  sbt -Dsnowpark.jdbcVersionExact=4.4.3-SNAPSHOT -Dmaven.repo.local="$REPO" \
+  sbt -Dsnowpark.jdbcVersionExact=4.5.0-SNAPSHOT -Dmaven.repo.local="$REPO" \
     "++ 2.12.20 jdbc4Compat/test" "++ 2.13.16 jdbc4Compat/test"
   ```
 

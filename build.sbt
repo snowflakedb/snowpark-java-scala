@@ -83,7 +83,7 @@ lazy val javadocSettings = inConfig(Javadoc)(Defaults.configSettings) ++ Seq(
 //
 // `jdbcVersionExact` is the ONLY hand-edited production JDBC version. It is a JDBC 4.x release with
 // the public APIs that Jdbc4Session uses (SnowflakeResultSet.getStructuredValue and the
-// internalApplicationName / internalApplicationVersion connection properties: 4.4.3 or later). It
+// internalApplicationName / internalApplicationVersion connection properties: 4.5.0 or later). It
 // selects the driver for
 //   * the published Snowpark POM (the one and only net.snowflake:snowflake-jdbc dependency),
 //   * the regular Java/Scala client distribution (the bundle's lib/ directory),
@@ -94,9 +94,9 @@ lazy val javadocSettings = inConfig(Javadoc)(Defaults.configSettings) ++ Seq(
 //
 // The default build therefore needs `jdbcVersionExact` to be published. Until then, validate with a
 // locally built driver: for local pre-release validation ONLY (e.g. a locally built
-// 4.4.3-SNAPSHOT), pass explicit system properties to sbt, with an isolated repository
+// 4.5.0-SNAPSHOT), pass explicit system properties to sbt, with an isolated repository
 // (scripts/install-local-jdbc.sh), after `sbt clean jdbc4Compat/clean`:
-// sbt -Dsnowpark.jdbcVersionExact=4.4.3-SNAPSHOT -Dmaven.repo.local=DIR ...
+// sbt -Dsnowpark.jdbcVersionExact=4.5.0-SNAPSHOT -Dmaven.repo.local=DIR ...
 // No environment variable is read, a non-default value is announced loudly, and publishing with
 // an override fails. Do not change the literal default for validation.
 //
@@ -113,7 +113,7 @@ lazy val javadocSettings = inConfig(Javadoc)(Defaults.configSettings) ++ Seq(
 // supported runtimes use JDBC 4.x.
 // ---------------------------------------------------------------------------------------------
 val jdbcVersionExactOverrideProperty = "snowpark.jdbcVersionExact"
-val jdbcVersionExact = sys.props.getOrElse(jdbcVersionExactOverrideProperty, "4.4.3")
+val jdbcVersionExact = sys.props.getOrElse(jdbcVersionExactOverrideProperty, "4.5.0")
 val jdbcVersionExactIsOverridden = sys.props.contains(jdbcVersionExactOverrideProperty)
 val jdbcVersion = "3.27.1"
 // A pre-release override is resolved ONLY from an isolated local Maven repository that the caller
