@@ -316,7 +316,7 @@ private[snowpark] class ServerConnection(
                   case dataType =>
                     // check the raw value before the typed getter, which would turn a null
                     // into a default value such as 0 or false
-                    if (data.getObject(resultIndex) == null) {
+                    if (resultSetExt.isNull(resultIndex)) {
                       null
                     } else {
                       dataType match {
@@ -1017,10 +1017,14 @@ private[snowpark] class ServerConnection(
 }
 
 /**
- * Reads a structured column through the session as plain JDK values and converts them to Snowpark
- * values. The conversion is the same for every driver and for clients and stored procedures alike;
- * it depends only on the declared type of the column and on the JDK values the session returns (see
- * [[SnowflakeSession.getStructuredObject]]), never on the class of a collection:
+ * Reads the cells that need more than a typed getter, through the session of the connection: the
+ * raw null probe and structured columns (see [[SnowflakeSession.isNull]] and
+ * [[SnowflakeSession.getStructuredValue]]).
+ *
+ * What a structured column becomes depends on the session. `Jdbc3Session` reads it as Snowpark
+ * always did on JDBC 3.x. For `Jdbc4Session`, [[SnowflakeResultSetExt.convert]] converts the plain
+ * JDK values of the driver, depending only on the declared type of the column and never on the
+ * class of a collection:
  *
  *   - ARRAY: an `ArrayBuffer` when it is the column's value, an `Array` when it is nested in
  *     another structured value. `Row.getSeq` and `Row.getAs` accept both.
@@ -1032,15 +1036,9 @@ private[snowpark] class ServerConnection(
  */
 private[snowflake] class SnowflakeResultSetExt(data: ResultSet, session: SnowflakeSession) {
 
-  def getObject(index: Int): Any = {
-    val meta = data.getMetaData
-    val field = FieldMetadata(
-      name = meta.getColumnName(index),
-      typeName = meta.getColumnTypeName(index),
-      sqlType = meta.getColumnType(index),
-      fields = session.getColumnFields(meta, index))
-    SnowflakeResultSetExt.convert(session.getStructuredObject(data, index), field, nested = false)
-  }
+  def isNull(index: Int): Boolean = session.isNull(data, index)
+
+  def getObject(index: Int): Any = session.getStructuredValue(data, index)
 }
 
 private[snowflake] object SnowflakeResultSetExt {

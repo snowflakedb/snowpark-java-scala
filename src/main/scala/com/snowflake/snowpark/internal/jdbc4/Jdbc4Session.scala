@@ -10,16 +10,15 @@ import java.sql.{
   Statement,
   Wrapper
 }
-import java.util.{Properties, List => JList}
+import java.util.{List => JList}
 
-import com.snowflake.snowpark.internal.{ErrorMessage, Utils}
+import com.snowflake.snowpark.internal.SnowflakeResultSetExt
 import com.snowflake.snowpark.internal.jdbc.{FieldMetadata, QueryStatus, SnowflakeSession}
 import net.snowflake.client.api.connection.{
   DownloadStreamConfig,
   SnowflakeConnection,
   UploadStreamConfig
 }
-import net.snowflake.client.api.driver.SnowflakeDriver
 import net.snowflake.client.api.exception.SnowflakeSQLException
 import net.snowflake.client.api.resultset.{
   SnowflakeResultSet,
@@ -31,8 +30,9 @@ import net.snowflake.client.api.statement.{SnowflakePreparedStatement, Snowflake
 import scala.collection.JavaConverters._
 
 /**
- * [[SnowflakeSession]] on any Snowflake JDBC 4.x [[java.sql.Connection]], for clients and for
- * stored procedures alike. It is the only JDBC 4.x implementation.
+ * [[SnowflakeSession]] on the Snowflake JDBC 4.x [[java.sql.Connection]] that a stored-procedure
+ * runtime hands to Snowpark. It is the only JDBC 4.x implementation: Snowpark opens its own client
+ * connections with JDBC 3.x (see `Jdbc3Session`).
  *
  * It uses `java.sql` and the driver's public `net.snowflake.client.api` package (4.5.0 or later)
  * and nothing else: no driver internals, no reflection and no session or factory provided by the
@@ -48,15 +48,8 @@ import scala.collection.JavaConverters._
  *
  * @param connection
  *   the connection to wrap. It must implement, or unwrap to, the driver's `SnowflakeConnection`
- * @param isStoredProcedure
- *   whether the connection belongs to a stored procedure call. This only changes how Snowpark
- *   behaves (for example `Session.close()` is rejected and no query tag is set); the driver calls
- *   are the same.
  */
-private[snowpark] final class Jdbc4Session(
-    connection: Connection,
-    override val isStoredProcedure: Boolean)
-    extends SnowflakeSession {
+private[snowpark] final class Jdbc4Session(connection: Connection) extends SnowflakeSession {
   import Jdbc4Session._
 
   require(connection != null, "connection must not be null")
@@ -65,6 +58,8 @@ private[snowpark] final class Jdbc4Session(
     unwrapOrFail(connection, classOf[SnowflakeConnection])
 
   override def getConnection: Connection = connection
+
+  override def isStoredProcedure: Boolean = true
 
   override def getSessionId: String = driverConnection.getSessionID
 
@@ -124,8 +119,26 @@ private[snowpark] final class Jdbc4Session(
     toFieldMetadata(
       unwrapOrFail(metadata, classOf[SnowflakeResultSetMetaData]).getColumnFields(column))
 
-  override def getStructuredObject(resultSet: ResultSet, column: Int): AnyRef =
+  // the raw value, as the driver's public getter returns it
+  override def isNull(resultSet: ResultSet, column: Int): Boolean =
+    resultSet.getObject(column) == null
+
+  /**
+   * The driver's plain JDK value of structured column `column`: ARRAY as a `java.util.List`, MAP as
+   * a `java.util.Map`, typed OBJECT as a `java.util.Map` from field name to value.
+   */
+  private[snowpark] def getStructuredObject(resultSet: ResultSet, column: Int): AnyRef =
     unwrapOrFail(resultSet, classOf[SnowflakeResultSet]).getStructuredValue(column)
+
+  override def getStructuredValue(resultSet: ResultSet, column: Int): Any = {
+    val meta = resultSet.getMetaData
+    val field = FieldMetadata(
+      name = meta.getColumnName(column),
+      typeName = meta.getColumnTypeName(column),
+      sqlType = meta.getColumnType(column),
+      fields = getColumnFields(meta, column))
+    SnowflakeResultSetExt.convert(getStructuredObject(resultSet, column), field, nested = false)
+  }
 
   override def isSnowflakeError(error: Throwable): Boolean =
     error.isInstanceOf[SnowflakeSQLException]
@@ -155,59 +168,9 @@ private[snowpark] final class Jdbc4Session(
 
 private[snowpark] object Jdbc4Session {
 
-  /** The internal application identity Snowpark reports to Snowflake at login. */
-  val ClientAppId = "Snowpark"
-
-  // The driver's documented connection property names for the internal application identity
-  // (SFSessionProperty.INTERNAL_APPLICATION_NAME / INTERNAL_APPLICATION_VERSION). They are plain
-  // strings here: the driver's public API exposes no constant for them.
-  private[snowpark] val InternalApplicationNameProperty = "internalApplicationName"
-  private[snowpark] val InternalApplicationVersionProperty = "internalApplicationVersion"
-
-  /**
-   * A client session on a new connection that the driver opens for `connURL`. The connection logs
-   * in as the Snowpark internal application, with the Snowpark version, through the driver's
-   * `internalApplicationName` and `internalApplicationVersion` connection properties.
-   */
-  def createClientSession(connURL: String, connParam: Properties): SnowflakeSession = {
-    val driver = SnowflakeDriver.INSTANCE
-    if (!driver.acceptsURL(connURL)) {
-      throw ErrorMessage.MISC_INVALID_CONNECTION_STRING(connURL)
-    }
-    new Jdbc4Session(
-      driver.connect(connURL, clientProperties(connParam)),
-      isStoredProcedure = false)
-  }
-
-  /**
-   * The connection properties of a Snowpark client: the caller's, with the Snowpark internal
-   * application identity. The driver requires the name and the version together, and accepts only
-   * its documented characters, which Snowpark's version number satisfies. The identity is
-   * Snowpark's, so it replaces an internal one the caller might have set. The driver looks property
-   * names up case-insensitively, so every case variation of the two names is removed before the
-   * canonical pair is added. Other caller properties, including unrelated ones such as
-   * `clientAppId` and `clientAppVersion`, are preserved as given. `connParam` is not modified.
-   */
-  private[snowpark] def clientProperties(connParam: Properties): Properties = {
-    val properties = new Properties()
-    connParam.entrySet.asScala.foreach(e => properties.put(e.getKey, e.getValue))
-    properties.keySet.asScala.toList.foreach {
-      case key: String
-          if key.equalsIgnoreCase(InternalApplicationNameProperty) ||
-            key.equalsIgnoreCase(InternalApplicationVersionProperty) =>
-        properties.remove(key)
-      case _ =>
-    }
-    properties.put(InternalApplicationNameProperty, ClientAppId)
-    properties.put(
-      InternalApplicationVersionProperty,
-      Utils.extractValidVersionNumber(Utils.Version))
-    properties
-  }
-
   /** The session of a stored-procedure call, on the connection the runtime created. */
-  def forStoredProcedure(connection: Connection): SnowflakeSession =
-    new Jdbc4Session(connection, isStoredProcedure = true)
+  def forStoredProcedure(connection: Connection): Jdbc4Session =
+    new Jdbc4Session(connection)
 
   /**
    * The internal driver class that `isReauthenticationRequest` matches by name. Present in the

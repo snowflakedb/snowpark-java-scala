@@ -24,6 +24,7 @@ import net.snowflake.client.jdbc.internal.apache.arrow.vector.util.{
 import net.snowflake.client.jdbc.{
   SnowflakeBaseResultSet,
   SnowflakeConnectionV1,
+  SnowflakeResultSetV1,
   SnowflakeReauthenticationRequest,
   SnowflakeResultSetMetaData,
   SnowflakeSQLException,
@@ -35,9 +36,10 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import scala.collection.JavaConverters._
 
-// Runs on the legacy JDBC 3.x (jdbc3-legacy) test classpath: the Jdbc3Session fallback that clients
-// on JDBC 3.x and legacy stored procedures use. Jdbc4Session is covered by the jdbc4Compat project,
-// which runs the same structured-value cases (StructuredParityCases) on the JDBC 4.x driver.
+// Runs on the legacy JDBC 3.x (jdbc3-legacy) test classpath: Jdbc3Session, which every client and
+// the legacy stored-procedure runtime use, and which reads result sets exactly as Snowpark did
+// before it supported JDBC 4.x. Jdbc4Session, which normalizes structured values and serves JDBC
+// 4.x stored procedures only, is covered by the jdbc4Compat project (StructuredParityCases).
 class Jdbc3SessionSuite extends AnyFunSuite {
 
   private def storedProcSession() = {
@@ -76,7 +78,9 @@ class Jdbc3SessionSuite extends AnyFunSuite {
   // ---- session selection ----
 
   test("JDBC 3.x is on the class path and JDBC 4.x is not") {
-    assert(!SnowflakeSessions.isJdbc4OnClassPath)
+    Class.forName("net.snowflake.client.jdbc.SnowflakeConnectionV1")
+    intercept[ClassNotFoundException](
+      Class.forName("net.snowflake.client.api.connection.SnowflakeConnection"))
   }
 
   test("a JDBC 3.x connection gets a Jdbc3Session, directly or through unwrap") {
@@ -102,7 +106,7 @@ class Jdbc3SessionSuite extends AnyFunSuite {
     assert(e.getMessage.contains("net.snowflake.client.jdbc.SnowflakeConnectionV1"))
   }
 
-  test("a client session without a JDBC 4.x driver uses JDBC 3.x") {
+  test("a client session is always a JDBC 3.x session") {
     val e = intercept[SnowparkClientException] {
       SnowflakeSessions.createClientSession("not-a-snowflake-url", new java.util.Properties())
     }
@@ -150,7 +154,7 @@ class Jdbc3SessionSuite extends AnyFunSuite {
     } finally loader.close()
   }
 
-  // ---- structured values ----
+  // ---- structured values: the JDBC 3.x reader as it was before JDBC 4.x support ----
 
   // JDBC 3.x field metadata for the neutral one; an unnamed field is called "" as JDBC 3.x does.
   private def driverFields(fields: Seq[FieldMetadata]): java.util.List[SFFieldMetadata] =
@@ -168,61 +172,6 @@ class Jdbc3SessionSuite extends AnyFunSuite {
         driverFields(f.fields))
     }.asJava
 
-  // The JDBC 3.x representation of a session value: the top-level value is wrapped, arrays are
-  // Arrow lists, nested maps are lists of {key, value}, numbers are BigDecimals and number keys of
-  // maps are strings. Object values come in the reverse of the declared order.
-  private def jdbc3Value(value: AnyRef, field: FieldMetadata, top: Boolean): AnyRef = {
-    def wrap(o: AnyRef): AnyRef = if (top) new StructObjectWrapper(null, o) else o
-    if (value == null) {
-      null
-    } else {
-      field.typeName match {
-        case "ARRAY" =>
-          val list = new JsonStringArrayList[AnyRef]()
-          value.asInstanceOf[java.util.List[AnyRef]].asScala.foreach { e =>
-            list.add(jdbc3Value(e, field.fields.head, top = false))
-          }
-          wrap(list)
-        case "OBJECT" if FieldMetadata.isStructuredMap(field.fields) =>
-          val Seq(keyField, valueField) = field.fields
-          val entries = value.asInstanceOf[java.util.Map[AnyRef, AnyRef]].asScala.toSeq
-          def key(k: AnyRef): AnyRef =
-            if (keyField.typeName == "NUMBER") String.valueOf(k)
-            else jdbc3Value(k, keyField, top = false)
-          if (top) {
-            val map = new java.util.HashMap[AnyRef, AnyRef]()
-            entries.foreach { case (k, v) =>
-              map.put(key(k), jdbc3Value(v, valueField, top = false))
-            }
-            wrap(map)
-          } else {
-            val list = new JsonStringArrayList[AnyRef]()
-            entries.foreach { case (k, v) =>
-              val entry = new JsonStringHashMap[AnyRef, AnyRef]()
-              entry.put("key", key(k))
-              entry.put("value", jdbc3Value(v, valueField, top = false))
-              list.add(entry)
-            }
-            list
-          }
-        case "OBJECT" =>
-          val map = new java.util.LinkedHashMap[AnyRef, AnyRef]()
-          value.asInstanceOf[java.util.Map[AnyRef, AnyRef]].asScala.toSeq.reverse.foreach {
-            case (k, v) =>
-              val f = field.fields.find(_.name == k).get
-              map.put(k, jdbc3Value(v, f, top = false))
-          }
-          wrap(map)
-        case "NUMBER" =>
-          value match {
-            case l: java.lang.Long => java.math.BigDecimal.valueOf(l)
-            case other => other
-          }
-        case _ => value
-      }
-    }
-  }
-
   // A JDBC 3.x result set of one column whose underlying driver result set returns `raw`.
   private def resultSet(column: FieldMetadata, raw: AnyRef): (ResultSet, ResultSetMetaData) = {
     val meta = Mockito.mock(
@@ -236,7 +185,7 @@ class Jdbc3SessionSuite extends AnyFunSuite {
 
     val sfBase = Mockito.mock(classOf[SFBaseResultSet])
     Mockito.when(sfBase.getObject(1)).thenReturn(raw, Nil: _*)
-    val rs = Mockito.mock(classOf[SnowflakeBaseResultSet])
+    val rs = Mockito.mock(classOf[SnowflakeResultSetV1])
     val sfField = classOf[SnowflakeBaseResultSet].getDeclaredField("sfBaseResultSet")
     sfField.setAccessible(true)
     sfField.set(rs, sfBase)
@@ -244,82 +193,119 @@ class Jdbc3SessionSuite extends AnyFunSuite {
     (rs, plain)
   }
 
-  cases.foreach { c =>
-    test(s"structured value: ${c.name}") {
-      val (session, _) = storedProcSession()
-      val (rs, meta) = resultSet(c.column, jdbc3Value(c.sessionValue, c.column, top = true))
-      assert(readFields(session, meta) == canonical(c.column.fields))
-      assert(readColumn(session, rs) == expectedOf(c))
-    }
-  }
-
-  private def decode(column: FieldMetadata, raw: AnyRef): AnyRef = {
+  private def read(column: FieldMetadata, raw: AnyRef): Any = {
+    val (session, _) = storedProcSession()
     val (rs, _) = resultSet(column, raw)
-    new Jdbc3StructuredDecoder(rs).decode(1, column)
+    session.getStructuredValue(rs, 1)
   }
 
-  test("decoder returns ArrayList for every array, whichever way the driver delivers it") {
-    val column = array(bigint())
-    def numbers(): JsonStringArrayList[AnyRef] = {
-      val list = new JsonStringArrayList[AnyRef]()
-      list.add(java.math.BigDecimal.ONE)
-      list.add(null)
-      list
-    }
-    val expected = java.util.Arrays.asList[AnyRef](java.math.BigDecimal.ONE, null)
-    val plain = new java.util.ArrayList[AnyRef]()
-    plain.add(java.math.BigDecimal.ONE)
-    plain.add(null)
-    Seq(plain, numbers(), new StructObjectWrapper(null, numbers())).foreach { raw =>
-      val decoded = decode(column, raw)
-      assert(decoded.getClass == classOf[java.util.ArrayList[_]])
-      assert(decoded == expected)
-    }
-    intercept[IllegalArgumentException](decode(column, new java.util.LinkedList[AnyRef]()))
+  private def wrapped(value: AnyRef): AnyRef = new StructObjectWrapper(null, value)
+
+  private def arrowList(values: AnyRef*): JsonStringArrayList[AnyRef] = {
+    val list = new JsonStringArrayList[AnyRef]()
+    values.foreach(v => list.add(v))
+    list
   }
 
-  test("decoder matches OBJECT fields by name: exact, else unique case-insensitive, else null") {
-    val column = obj(bigint("a"), varchar("B"), boolean("c"))
-    val one = java.math.BigDecimal.ONE
+  private val one = java.math.BigDecimal.ONE
+
+  test("the column metadata of a JDBC 3.x result set is read through the driver") {
+    val (session, _) = storedProcSession()
+    val column = array(obj(decimal(10, 2, "price"), varchar("name")))
+    val (_, meta) = resultSet(column, null)
+    assert(canonical(session.getColumnFields(meta, 1)) == canonical(column.fields))
+  }
+
+  test("a SQL NULL is found by the raw probe, and every structured type reads it as null") {
+    val (session, _) = storedProcSession()
+    Seq(array(bigint()), map(varchar(), bigint()), obj(bigint("a")), varchar()).foreach { column =>
+      val (rs, _) = resultSet(column, null)
+      assert(session.isNull(rs, 1))
+      assert(session.getStructuredValue(rs, 1) == null)
+    }
+    val (rs, _) = resultSet(array(bigint()), wrapped(arrowList(one)))
+    assert(!session.isNull(rs, 1))
+  }
+
+  test("the raw probe and the structured reader need the driver's own result set") {
+    val (session, _) = storedProcSession()
+    val plain = Mockito.mock(classOf[ResultSet])
+    val e = intercept[IllegalArgumentException](session.isNull(plain, 1))
+    assert(e.getMessage.startsWith("Unsupported JDBC ResultSet Object"))
+    intercept[IllegalArgumentException](session.getStructuredValue(plain, 1))
+  }
+
+  test("a top-level ARRAY is a Buffer and nested ARRAYs are Arrays") {
+    val column = array(array(bigint()))
+    val result = read(column, wrapped(arrowList(arrowList(one), arrowList())))
+    assert(result.isInstanceOf[scala.collection.mutable.Buffer[_]])
+    val outer = result.asInstanceOf[scala.collection.mutable.Buffer[Any]]
+    assert(outer.forall(_.isInstanceOf[Array[_]]))
+    assert(outer.map(_.asInstanceOf[Array[Any]].toSeq) == Seq(Seq(1L), Seq()))
+  }
+
+  test("an ARRAY from a driver older than 3.20.0 arrives unwrapped and is an Array") {
+    val result = read(array(bigint()), arrowList(one, java.math.BigDecimal.TEN))
+    assert(result.asInstanceOf[Array[Any]].toSeq == Seq(1L, 10L))
+  }
+
+  test("an ARRAY that is neither a list nor wrapped is rejected") {
+    intercept[IllegalArgumentException](read(array(bigint()), new java.util.LinkedList[AnyRef]()))
+  }
+
+  test("a null element of an ARRAY is not handled: the legacy reader fails on it") {
+    // Only a null column value is a null; a null inside a structured value is not, as before.
+    intercept[NullPointerException](read(array(varchar()), wrapped(arrowList("a", null))))
+    intercept[MatchError](read(array(bigint()), wrapped(arrowList(one, null))))
+  }
+
+  test("an untyped ARRAY and OBJECT are text") {
+    assert(read(FieldMetadata("", "ARRAY", java.sql.Types.ARRAY), "[1,2]") == "[1,2]")
+    assert(read(FieldMetadata("", "OBJECT", java.sql.Types.STRUCT), "{}") == "{}")
+  }
+
+  test("a MAP is a Scala Map, whichever way the driver delivers it") {
+    val column = map(varchar(), bigint())
+    val topLevel = new java.util.HashMap[AnyRef, AnyRef]()
+    topLevel.put("a", one)
+    assert(read(column, wrapped(topLevel)) == Map("a" -> 1L))
+    assert(read(column, topLevel) == Map("a" -> 1L))
+
+    // nested maps are lists of {key, value}, and number keys are strings
+    val entry = new JsonStringHashMap[AnyRef, AnyRef]()
+    entry.put("key", "5")
+    entry.put("value", "v")
+    val nested = read(array(map(bigint(), varchar())), wrapped(arrowList(arrowList(entry))))
+    assert(nested.asInstanceOf[scala.collection.Seq[Any]].toList == List(Map(5L -> "v")))
+  }
+
+  test("a typed OBJECT pairs the driver's entries with the declared fields by position") {
+    val column = obj(bigint("a"), varchar("b"))
     def raw(entries: (String, AnyRef)*): AnyRef = {
       val map = new java.util.LinkedHashMap[AnyRef, AnyRef]()
       entries.foreach { case (k, v) => map.put(k, v) }
       map
     }
-    def fields(c: FieldMetadata, raw: AnyRef): java.util.Map[String, AnyRef] =
-      decode(c, raw).asInstanceOf[java.util.Map[String, AnyRef]]
-
-    // values in another order than declared: the result has the declared order
-    var decoded = fields(column, raw("c" -> java.lang.Boolean.TRUE, "B" -> "b", "a" -> one))
-    assert(decoded.keySet.asScala.toList == List("a", "B", "c"))
-    assert(decoded.get("a") == one && decoded.get("B") == "b")
-    // a unique key that differs in case only
-    decoded = fields(column, raw("A" -> one, "b" -> "b"))
-    assert(decoded.get("a") == one && decoded.get("B") == "b")
-    // an exact key wins over a case-insensitive one
-    decoded = fields(column, raw("A" -> java.math.BigDecimal.TEN, "a" -> one))
-    assert(decoded.get("a") == one)
-    // several keys that differ in case only and none is exact: ambiguous, so null
-    decoded = fields(
-      obj(FieldMetadata("Id", "NUMBER", java.sql.Types.BIGINT)),
-      raw("ID" -> one, "id" -> java.math.BigDecimal.TEN))
-    assert(decoded.get("Id") == null)
-    // a missing field is null
-    decoded = fields(column, raw("a" -> one))
-    assert(decoded.get("c") == null)
+    // the Row has the driver's keys, each value converted by the field at the same position
+    assert(
+      normalize(read(column, wrapped(raw("a" -> one, "b" -> "s")))) ==
+        Map("a" -> 1L, "b" -> "s"))
+    assert(
+      normalize(read(column, wrapped(raw("x" -> one, "y" -> "s")))) ==
+        Map("x" -> 1L, "y" -> "s"))
+    // before 3.20.0 the entries are not wrapped
+    assert(normalize(read(column, raw("a" -> one, "b" -> "s"))) == Map("a" -> 1L, "b" -> "s"))
+    // entries in another order than declared are not matched by name: "s" is read as a BIGINT
+    intercept[NumberFormatException](read(column, wrapped(raw("b" -> "s", "a" -> one))))
   }
 
-  test("a top-level ARRAY is an ArrayBuffer and nested ARRAYs are Arrays") {
+  test("structured values are read by the legacy reader through SnowflakeResultSetExt too") {
     val (session, _) = storedProcSession()
-    val column = array(array(bigint()))
-    val value = jlist(jlist(1L), jlist())
-    val (rs, _) = resultSet(column, jdbc3Value(value, column, top = true))
-    val result = new com.snowflake.snowpark.internal.SnowflakeResultSetExt(rs, session)
-      .getObject(1)
-    assert(result.isInstanceOf[scala.collection.mutable.ArrayBuffer[_]])
-    val outer = result.asInstanceOf[scala.collection.mutable.ArrayBuffer[Any]]
-    assert(outer.forall(_.isInstanceOf[Array[_]]))
-    assert(outer.map(_.asInstanceOf[Array[Any]].toSeq) == Seq(Seq(1L), Seq()))
+    val (rs, _) = resultSet(array(bigint()), wrapped(arrowList(one)))
+    assert(session.getStructuredValue(rs, 1) == scala.collection.mutable.Buffer(1L))
+    val viaExt = new com.snowflake.snowpark.internal.SnowflakeResultSetExt(rs, session)
+    assert(!viaExt.isNull(1))
+    assert(viaExt.getObject(1) == scala.collection.mutable.Buffer(1L))
   }
 
   // ---- column types and the row iterator, over a mock session ----
@@ -349,7 +335,7 @@ class Jdbc3SessionSuite extends AnyFunSuite {
         Seq(StructField("k", StringType, true), StructField("v", BooleanType, true))))
   }
 
-  test("row iterator returns null for null cells without consulting the typed getter") {
+  test("row iterator returns null for cells that the session's raw probe finds null") {
     val types = Seq(
       ("INTEGER", java.sql.Types.INTEGER),
       ("BOOLEAN", java.sql.Types.BOOLEAN),
@@ -373,7 +359,7 @@ class Jdbc3SessionSuite extends AnyFunSuite {
     Mockito.when(session.getColumnFields(any(), anyInt())).thenReturn(Nil)
     // first row: all null; the typed getters would return defaults (0 / false) if consulted
     Mockito.when(rs.next()).thenReturn(true, false)
-    Mockito.when(rs.getObject(anyInt())).thenReturn(null, Nil: _*)
+    Mockito.when(session.isNull(any(), anyInt())).thenReturn(true)
     Mockito.when(rs.getInt(anyInt())).thenReturn(0)
     Mockito.when(rs.getBoolean(anyInt())).thenReturn(false)
     Mockito.when(rs.getDouble(anyInt())).thenReturn(0.0)
@@ -408,7 +394,6 @@ class Jdbc3SessionSuite extends AnyFunSuite {
     Mockito.when(meta.isSigned(1)).thenReturn(true)
     Mockito.when(session.getColumnFields(any(), anyInt())).thenReturn(Nil)
     Mockito.when(rs.next()).thenReturn(true, false)
-    Mockito.when(rs.getObject(1)).thenReturn(Integer.valueOf(5), Nil: _*)
     Mockito.when(rs.getInt(1)).thenReturn(5)
     val statement = Mockito.mock(classOf[Statement])
     Mockito.when(statement.getResultSet).thenReturn(rs)

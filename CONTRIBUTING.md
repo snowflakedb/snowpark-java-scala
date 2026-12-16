@@ -77,23 +77,21 @@ otherwise, that new Java test suite will be ignored.
 
 ### JDBC driver versions
 
-`jdbcVersionExact` in `build.sbt` is the only hand-edited production JDBC version. It is the JDBC 4.x
-driver in the published POM, in the client distribution, and for the Java stored-procedure exact
-runtime, and it is what `Jdbc4Session` is compiled against. `Jdbc4Session` is the only JDBC 4.x
-implementation of Snowpark's internal `SnowflakeSession` trait: it uses `java.sql` and the driver's
-public `net.snowflake.client.api` package, with no reflection and no driver internals, and it needs
-4.5.0 or later. The one exception is reauthentication: to keep the JDBC 3.x behavior of matching the
+`jdbcVersion` in `build.sbt` is the JDBC 3.27.1 driver in the published POM and the client
+distribution. Ordinary clients and legacy stored procedures still use the JDBC 3.x result decoding
+behavior. `jdbcVersionExact` is the JDBC 4.x driver for Java stored procedures that use the exact
+runtime. It is kept out of the regular client distribution and is used to compile `Jdbc4Session`,
+which uses `java.sql` and the driver's public `net.snowflake.client.api` package and needs 4.5.0 or
+later. The one exception is reauthentication: to keep the JDBC 3.x behavior of matching the
 driver's `SnowflakeReauthenticationRequest` type (and its subclasses, not a vendor code), it compares
 the name `net.snowflake.client.internal.jdbc.SnowflakeReauthenticationRequest` against the class
 hierarchy of a public `SnowflakeSQLException`. That class is internal to the driver and is neither
 imported nor loaded; if a driver release renames it, matching stops (fails closed) and
-`Jdbc4ReauthenticationSuite` fails. JDBC 3.27.1 (`jdbcVersion`) is kept only to compile `Jdbc3Session`, the fallback for
-clients and legacy stored-procedure runtimes that still run on JDBC 3.x, and to run the root
-project's tests. It lives in the hidden `jdbc3-legacy` configuration and is never published or
-placed on a production classpath. Fat jars never contain a JDBC driver.
+`Jdbc4ReauthenticationSuite` fails. Fat jars never contain a JDBC driver.
 
-- `sbt jdbc4Compat/test` runs Snowpark on a classpath with only the exact driver, and checks the
-  published POM and the packaged `META-INF/snowflake/snowpark-exact-runtime.properties`.
+- `sbt jdbc4Compat/test` runs Snowpark on a classpath with only the exact driver. It checks that the
+  published POM still points to the client driver and verifies the packaged
+  `META-INF/snowflake/snowpark-exact-runtime.properties` against the exact driver.
 - `scripts/exact-runtime-metadata.sh [OUTPUT_FILE]` (or `sbt printExactRuntimeMetadata`) prints
   `JDBC_GAV` and `JDBC_SHA256` for packaging automation that pairs a Snowpark build with its
   driver.

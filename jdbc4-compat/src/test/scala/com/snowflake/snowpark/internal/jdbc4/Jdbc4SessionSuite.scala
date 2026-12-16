@@ -2,10 +2,8 @@ package com.snowflake.snowpark.internal.jdbc4
 
 import java.io.{ByteArrayInputStream, InputStream}
 import java.sql.{Connection, SQLException}
-import java.util.Properties
 
-import com.snowflake.snowpark.internal.{ServerConnection, Utils}
-import com.snowflake.snowpark.internal.jdbc.{FieldMetadata, SnowflakeSession}
+import com.snowflake.snowpark.internal.ServerConnection
 import com.snowflake.snowpark.internal.jdbc.StructuredParityCases._
 import com.snowflake.snowpark.internal.jdbc4.Jdbc4Fakes._
 import com.snowflake.snowpark.types.{BooleanType, StringType, StructuredMapType}
@@ -16,8 +14,8 @@ import org.scalatest.funsuite.AnyFunSuite
 
 // Runs on the production classpath of the regular client: Snowpark plus only the exact JDBC 4.x
 // driver (`jdbcVersionExact` in build.sbt). The driver's connection, statement and result set types
-// are faked through the driver's real public interfaces; the JDBC 3.x run of the same structured
-// value cases is Jdbc3SessionSuite in the root project.
+// are faked through the driver's real public interfaces. Jdbc4Session serves stored procedures
+// only: clients always use JDBC 3.x (Jdbc3SessionSuite in the root project).
 class Jdbc4SessionSuite extends AnyFunSuite {
 
   private def status(name: String): QueryStatus =
@@ -37,10 +35,10 @@ class Jdbc4SessionSuite extends AnyFunSuite {
       case ("getChildQueryIds", List("q1")) => Array("c1", "c2")
       case ("downloadStream", _) => download
     }
-    val session = new Jdbc4Session(connection.instance, isStoredProcedure = false)
+    val session = Jdbc4Session.forStoredProcedure(connection.instance)
 
     assert(session.getConnection eq connection.instance)
-    assert(!session.isStoredProcedure)
+    assert(session.isStoredProcedure)
     assert(session.getSessionId == "42")
     assert(session.getDatabase == "DB")
     assert(session.getSchema == "SC")
@@ -59,7 +57,7 @@ class Jdbc4SessionSuite extends AnyFunSuite {
   test("uploads and downloads go through the stream configurations") {
     val download = new ByteArrayInputStream(Array[Byte](9))
     val connection = driverConnection { case ("downloadStream", _) => download }
-    val session = new Jdbc4Session(connection.instance, isStoredProcedure = true)
+    val session = new Jdbc4Session(connection.instance)
 
     val data: InputStream = new ByteArrayInputStream(Array[Byte](1))
     session.uploadStream("@stage", "folder/", data, "file.txt", compress = false)
@@ -86,16 +84,6 @@ class Jdbc4SessionSuite extends AnyFunSuite {
         .isDecompress)
   }
 
-  test("the stored-procedure flag changes nothing but what the session reports") {
-    val connection = driverConnection { case ("getSessionID", Nil) => "7" }
-    val storedProc = Jdbc4Session.forStoredProcedure(connection.instance)
-    assert(storedProc.isStoredProcedure)
-    assert(storedProc.getSessionId == "7")
-    val client = new Jdbc4Session(connection.instance, isStoredProcedure = false)
-    assert(!client.isStoredProcedure)
-    assert(client.getSessionId == "7")
-  }
-
   test("the session never closes the connection it was given") {
     val connection = driverConnection()
     val session = Jdbc4Session.forStoredProcedure(connection.instance)
@@ -107,16 +95,16 @@ class Jdbc4SessionSuite extends AnyFunSuite {
   test("a connection that unwraps to the driver's connection works the same") {
     val driver = driverConnection { case ("getSessionID", Nil) => "pooled" }
     val wrapper = wrappingConnection(driver.instance)
-    val session = new Jdbc4Session(wrapper.instance, isStoredProcedure = true)
+    val session = new Jdbc4Session(wrapper.instance)
     assert(session.getConnection eq wrapper.instance)
     assert(session.getSessionId == "pooled")
   }
 
   test("a connection that is not the driver's, or null, is rejected") {
-    intercept[IllegalArgumentException](new Jdbc4Session(null, isStoredProcedure = true))
+    intercept[IllegalArgumentException](new Jdbc4Session(null))
     val foreign = fake[Connection](classOf[Connection])()
     val e = intercept[IllegalArgumentException] {
-      new Jdbc4Session(foreign.instance, isStoredProcedure = true)
+      new Jdbc4Session(foreign.instance)
     }
     assert(e.getMessage.contains("net.snowflake.client.api.connection.SnowflakeConnection"))
     assert(e.getCause.isInstanceOf[SQLException])
@@ -125,7 +113,7 @@ class Jdbc4SessionSuite extends AnyFunSuite {
   // ---- statements and result sets ----
 
   test("statement and result set operations use the driver's public interfaces") {
-    val session = new Jdbc4Session(driverConnection().instance, isStoredProcedure = false)
+    val session = new Jdbc4Session(driverConnection().instance)
     val async = driverResultSet()
     val statement = driverStatement {
       case ("executeAsyncQuery", Nil) => async.instance
@@ -145,7 +133,7 @@ class Jdbc4SessionSuite extends AnyFunSuite {
   }
 
   test("statements and result sets are reached through unwrap as well") {
-    val session = new Jdbc4Session(driverConnection().instance, isStoredProcedure = false)
+    val session = new Jdbc4Session(driverConnection().instance)
     val driverStmt = driverStatement { case ("getQueryID", Nil) => "q" }
     val stmtWrapper = fake[java.sql.Statement](classOf[java.sql.Statement]) {
       case ("unwrap", List(c))
@@ -169,97 +157,6 @@ class Jdbc4SessionSuite extends AnyFunSuite {
     assert(session.isSnowflakeError(new SnowflakeSQLException("bad", "42000", 2003)))
     assert(!session.isSnowflakeError(new SQLException("plain")))
     assert(!session.isSnowflakeError(new RuntimeException("other")))
-  }
-
-  // ---- the client application identity ----
-
-  test("a client logs in as Snowpark with the driver's internal application properties") {
-    assert(Jdbc4Session.InternalApplicationNameProperty == "internalApplicationName")
-    assert(Jdbc4Session.InternalApplicationVersionProperty == "internalApplicationVersion")
-    val given = new Properties()
-    given.put("user", "u")
-    given.put("clientAppId", "Mine")
-    given.put("clientAppVersion", "0.0.1")
-    given.put("a-number", Integer.valueOf(5))
-
-    val properties = Jdbc4Session.clientProperties(given)
-
-    assert(properties.get("internalApplicationName") == "Snowpark")
-    assert(
-      properties.get("internalApplicationVersion") ==
-        Utils.extractValidVersionNumber(Utils.Version))
-    // unrelated caller properties are preserved
-    assert(properties.get("clientAppId") == "Mine")
-    assert(properties.get("clientAppVersion") == "0.0.1")
-    assert(properties.get("user") == "u")
-    assert(properties.get("a-number") == Integer.valueOf(5))
-    assert(properties.size == 6)
-    // the caller's properties are not modified
-    assert(given.size == 4)
-    assert(!given.containsKey("internalApplicationName"))
-    assert(!given.containsKey("internalApplicationVersion"))
-
-    // the characters the driver accepts for the two properties
-    assert(
-      properties.getProperty("internalApplicationName").matches("[A-Za-z][A-Za-z0-9._-]{0,63}"))
-    assert(
-      properties
-        .getProperty("internalApplicationVersion")
-        .matches("[A-Za-z0-9][A-Za-z0-9._+-]{0,63}"))
-  }
-
-  test("Snowpark's internal application identity replaces one that the caller set") {
-    val given = new Properties()
-    given.put("internalApplicationName", "Other")
-    given.put("internalApplicationVersion", "9.9.9")
-
-    val properties = Jdbc4Session.clientProperties(given)
-
-    assert(properties.get("internalApplicationName") == "Snowpark")
-    assert(
-      properties.get("internalApplicationVersion") ==
-        Utils.extractValidVersionNumber(Utils.Version))
-    assert(properties.size == 2)
-    assert(given.get("internalApplicationName") == "Other")
-    assert(given.get("internalApplicationVersion") == "9.9.9")
-  }
-
-  test("Snowpark's internal application identity replaces case variations from the caller") {
-    val given = new Properties()
-    given.put("INTERNALAPPLICATIONNAME", "Upper")
-    given.put("InternalApplicationName", "Mixed")
-    given.put("internalapplicationversion", "1.2.3")
-    given.put("INTERNALAPPLICATIONVERSION", "4.5.6")
-    given.put("user", "u")
-
-    val properties = Jdbc4Session.clientProperties(given)
-
-    assert(properties.size == 3)
-    assert(properties.get("internalApplicationName") == "Snowpark")
-    assert(
-      properties.get("internalApplicationVersion") ==
-        Utils.extractValidVersionNumber(Utils.Version))
-    assert(properties.get("user") == "u")
-    Seq(
-      "INTERNALAPPLICATIONNAME",
-      "InternalApplicationName",
-      "internalapplicationversion",
-      "INTERNALAPPLICATIONVERSION").foreach(k => assert(!properties.containsKey(k), k))
-    // the caller's properties are not modified
-    assert(given.size == 5)
-    assert(given.get("INTERNALAPPLICATIONNAME") == "Upper")
-    assert(given.get("InternalApplicationName") == "Mixed")
-    assert(given.get("internalapplicationversion") == "1.2.3")
-    assert(given.get("INTERNALAPPLICATIONVERSION") == "4.5.6")
-    assert(!given.containsKey("internalApplicationName"))
-    assert(!given.containsKey("internalApplicationVersion"))
-  }
-
-  test("a client with a connection string the driver does not accept fails with Snowpark's error") {
-    val e = intercept[com.snowflake.snowpark.SnowparkClientException] {
-      Jdbc4Session.createClientSession("not-a-snowflake-url", new Properties())
-    }
-    assert(e.errorCode == "0405", e.getMessage)
   }
 
   // ---- column metadata ----
@@ -317,18 +214,16 @@ class Jdbc4SessionSuite extends AnyFunSuite {
     assert(rs.named("getStructuredValue") == List(("getStructuredValue", List(Integer.valueOf(1)))))
   }
 
-  test("a client and a stored procedure convert structured values the same way") {
-    val driver = driverConnection()
-    val sessions: Seq[SnowflakeSession] = Seq(
-      new Jdbc4Session(driver.instance, isStoredProcedure = false),
-      Jdbc4Session.forStoredProcedure(driver.instance))
-    cases.foreach { c =>
-      val results = sessions.map { session =>
-        val (rs, _) = structuredResultSet(c.column, c.sessionValue)
-        readColumn(session, rs.instance)
-      }
-      assert(results.distinct.size == 1, c.name)
-    }
+  test("a SQL NULL is found by the raw getObject, and a null structured value reads as null") {
+    val session = Jdbc4Session.forStoredProcedure(driverConnection().instance)
+    val present = driverResultSet { case ("getObject", List(i)) if i == Integer.valueOf(1) => "x" }
+    val absent = driverResultSet { case ("getObject", List(i)) if i == Integer.valueOf(1) => null }
+    assert(!session.isNull(present.instance, 1))
+    assert(session.isNull(absent.instance, 1))
+    // the typed getters are never consulted
+    assert(present.calls.forall(_._1 == "getObject"))
+    val (rs, _) = structuredResultSet(array(bigint()), null)
+    assert(session.getStructuredValue(rs.instance, 1) == null)
   }
 
   // ---- what Jdbc4Session may use ----

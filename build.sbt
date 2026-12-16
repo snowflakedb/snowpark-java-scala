@@ -81,15 +81,11 @@ lazy val javadocSettings = inConfig(Javadoc)(Defaults.configSettings) ++ Seq(
 // ---------------------------------------------------------------------------------------------
 // JDBC driver versions
 //
-// `jdbcVersionExact` is the ONLY hand-edited production JDBC version. It is a JDBC 4.x release with
-// the public APIs that Jdbc4Session uses (SnowflakeResultSet.getStructuredValue and the
-// internalApplicationName / internalApplicationVersion connection properties: 4.5.0 or later). It
-// selects the driver for
-//   * the published Snowpark POM (the one and only net.snowflake:snowflake-jdbc dependency),
-//   * the regular Java/Scala client distribution (the bundle's lib/ directory),
-//   * the compile classpath of Jdbc4Session, which is compiled against the driver's public
-//     net.snowflake.client.api package, and
-//   * the Java stored-procedure exact runtime (via the exact-runtime metadata resource below).
+// `jdbcVersion` is the regular Java/Scala client driver, published in the POM and distribution
+// and used by the root tests. 3.27.0+ is required for native INTERVAL result-set reads.
+//
+// `jdbcVersionExact` selects the JDBC 4.x driver for Java stored procedures (via the exact-runtime
+// metadata resource below) and for compiling Jdbc4Session. It is not a regular client dependency.
 // Fat jars never contain the driver.
 //
 // The default build therefore needs `jdbcVersionExact` to be published. Until then, validate with a
@@ -100,17 +96,7 @@ lazy val javadocSettings = inConfig(Javadoc)(Defaults.configSettings) ++ Seq(
 // No environment variable is read, a non-default value is announced loudly, and publishing with
 // an override fails. Do not change the literal default for validation.
 //
-// `jdbcVersion` (JDBC 3.27.1) is a build/legacy-compatibility dependency only: Jdbc3Session is
-// compiled against it, and the root project's tests run on it. Snowpark falls back to Jdbc3Session
-// when the JDBC 4.x API is not on the runtime class path (clients on JDBC 3.x, legacy stored
-// procedures). It is held in the hidden `jdbc3-legacy` configuration, so it is NOT in the published
-// POM, the distribution, or any production runtime classpath; JDBC 3.x and 4.x must never share a
-// runtime classpath. They share exactly one class name (net.snowflake.client.jdbc.SnowflakeDriver),
-// which Snowpark does not use, so both can be on the compile classpath. Neither driver's classes
-// are linked until Snowpark selects the matching session (see SnowflakeSessions).
-// 3.27.0+ is required for native INTERVAL -> java.time.Duration / Period ResultSet reads.
-// TODO: Retire this dependency, Jdbc3Session and the legacy stored-procedure entry point after all
-// supported runtimes use JDBC 4.x.
+// The two drivers must never share a runtime classpath.
 // ---------------------------------------------------------------------------------------------
 val jdbcVersionExactOverrideProperty = "snowpark.jdbcVersionExact"
 val jdbcVersionExact = sys.props.getOrElse(jdbcVersionExactOverrideProperty, "4.5.0")
@@ -139,7 +125,7 @@ lazy val localJdbcResolvers: Seq[Resolver] =
 val jdbcVersionExactOverrideChecked: Unit = if (jdbcVersionExactIsOverridden) {
   // scalastyle:off println
   println(
-    s"WARNING: -D$jdbcVersionExactOverrideProperty=$jdbcVersionExact overrides the production " +
+    s"WARNING: -D$jdbcVersionExactOverrideProperty=$jdbcVersionExact overrides the stored-procedure " +
       "JDBC version. This is for local pre-release validation only.")
   // scalastyle:on println
   require(
@@ -150,9 +136,9 @@ val jacksonVersion = "2.18.0"
 val openTelemetryVersion = "1.39.0"
 val slf4jVersion = "2.0.16"
 
-// Hidden configuration holding the legacy JDBC 3.x driver. It is deliberately not a standard Maven
-// scope, so it never reaches the published POM, the distribution, or a production runtime classpath.
-lazy val Jdbc3Legacy = config("jdbc3-legacy").hide
+// Hidden configuration holding the exact stored-procedure driver. It is intentionally not a Maven
+// scope, so the exact driver does not reach the published POM, runtime or distribution.
+lazy val Jdbc4Exact = config("jdbc4-exact").hide
 
 lazy val exactJdbcJarName = s"$jdbcName-$jdbcVersionExact.jar"
 lazy val legacyJdbcJarName = s"$jdbcName-$jdbcVersion.jar"
@@ -188,20 +174,10 @@ def sha256Hex(file: File): String = {
 def metadataText(entries: Seq[(String, String)]): String =
   entries.map { case (k, v) => s"$k=$v\n" }.mkString
 
-// Compile (and document) against both drivers: Jdbc4Session needs the exact JDBC 4.x driver, which
-// the project depends on, and Jdbc3Session needs JDBC 3.x. Neither classpath is ever used to run
-// Snowpark: the runtime classpath, the distribution and the POM carry the exact driver only.
+// Compile (and document) against both drivers, keeping JDBC 4.x off the normal runtime.
 lazy val bothJdbcDriversClasspath: Seq[Setting[_]] = Seq(externalDependencyClasspath := {
-  val legacy = Classpaths.managedJars(Jdbc3Legacy, classpathTypes.value, update.value)
-  externalDependencyClasspath.value ++ legacy
-})
-
-// Run the root project's tests on the legacy JDBC 3.x driver instead of the exact one: its suites
-// use JDBC 3.x classes, and the JDBC 3.x and 4.x drivers must never share a runtime classpath. The
-// exact driver is tested by the jdbc4Compat project.
-lazy val legacyJdbcTestClasspath: Seq[Setting[_]] = Seq(externalDependencyClasspath := {
-  val legacy = Classpaths.managedJars(Jdbc3Legacy, classpathTypes.value, update.value)
-  externalDependencyClasspath.value.filterNot(a => isJdbcDriverJar(a.data)) ++ legacy
+  val exact = Classpaths.managedJars(Jdbc4Exact, classpathTypes.value, update.value)
+  externalDependencyClasspath.value ++ exact
 })
 
 lazy val root = (project in file("."))
@@ -241,7 +217,7 @@ lazy val root = (project in file("."))
     crossScalaVersions := Seq("2.12.20", "2.13.16"),
     // Compile to Java 8 bytecode so published artifacts run on JDK 8 through 21+.
     javacOptions ++= Seq("-source", "1.8", "-target", "1.8"),
-    ivyConfigurations += Jdbc3Legacy,
+    ivyConfigurations += Jdbc4Exact,
     // Only for local pre-release validation of an explicit -Dsnowpark.jdbcVersionExact override.
     resolvers ++= localJdbcResolvers,
     libraryDependencies ++= Seq(
@@ -254,10 +230,8 @@ lazy val root = (project in file("."))
       "commons-io" % "commons-io" % "2.14.0",
       "io.opentelemetry" % "opentelemetry-api" % openTelemetryVersion,
       "javax.xml.bind" % "jaxb-api" % "2.3.1",
-      // Production driver: published POM, distribution, runtime.
-      "net.snowflake" % jdbcName % jdbcVersionExact,
-      // Legacy driver: compile/test of the Jdbc3Session fallback only.
-      ("net.snowflake" % jdbcName % jdbcVersion) % Jdbc3Legacy,
+      "net.snowflake" % jdbcName % jdbcVersion,
+      ("net.snowflake" % jdbcName % jdbcVersionExact) % Jdbc4Exact,
       "org.scala-lang" % "scala-library" % scalaVersion.value,
       "org.scala-lang" % "scala-compiler" % scalaVersion.value,
       "org.slf4j" % "slf4j-api" % slf4jVersion,
@@ -270,7 +244,6 @@ lazy val root = (project in file("."))
       "org.scalatest" %% "scalatest" % "3.2.19" % Test),
     inConfig(Compile)(bothJdbcDriversClasspath),
     inConfig(Javadoc)(bothJdbcDriversClasspath),
-    inConfig(Test)(legacyJdbcTestClasspath),
     scalafmtOnCompile := true,
     javafmtOnCompile := true,
     Test / testOptions := Seq(Tests.Argument(TestFrameworks.JUnit, "-a", "-v", "-q")),
@@ -324,16 +297,16 @@ lazy val root = (project in file("."))
     // Disable publishing test source files in all scenarios.
     Test / packageSrc / publishArtifact := false,
 
-    // Exact-runtime metadata: the only JDBC version input is jdbcVersionExact. The driver jar is the
-    // one sbt resolved for the runtime classpath, so JDBC_SHA256 is that exact artifact's digest.
+    // Hash the JDBC 4.x jar from the hidden configuration, not the client driver.
     exactRuntimeMetadata := {
-      val jars = (Runtime / externalDependencyClasspath).value
+      val jars = Classpaths
+        .managedJars(Jdbc4Exact, classpathTypes.value, update.value)
         .map(_.data)
         .filter(_.getName == exactJdbcJarName)
         .distinct
       require(
         jars.size == 1,
-        s"Expected exactly one $exactJdbcJarName on the runtime classpath, found: $jars")
+        s"Expected exactly one $exactJdbcJarName in $Jdbc4Exact, found: $jars")
       Seq(
         "JDBC_GAV" -> s"net.snowflake:$jdbcName:$jdbcVersionExact",
         "JDBC_SHA256" -> sha256Hex(jars.head))
@@ -427,7 +400,7 @@ lazy val root = (project in file("."))
       assembly.value -> s"${snowparkName}_${scalaVersion.value.split("\\.").take(2).mkString(".")}-$snowparkVersion-with-dependencies.jar",
       file("preview-tarball/preload.scala") -> "preload.scala",
       file("preview-tarball/run.sh") -> "run.sh"),
-    // The runtime classpath carries the exact JDBC driver, never the legacy 3.x one.
+    // The regular client distribution carries only the JDBC 3.x driver.
     Universal / mappings ++= (Runtime / dependencyClasspath).value.map { f =>
       file(f.data.getPath) -> s"lib/${f.data.getName}"
     },
@@ -496,11 +469,8 @@ lazy val root = (project in file("."))
         </developer>
       </developers>)
 
-// Unpublished compatibility project. The root project's tests run on JDBC 3.x, but this project's
-// classpath resolves only the production JDBC driver (jdbcVersionExact) that root publishes,
-// exactly as in the regular-client distribution and the exact stored-procedure runtime. Its tests
-// run Jdbc4Session against the driver's real public API and verify the published POM and the
-// packaged exact-runtime metadata. The two drivers must never share a runtime classpath.
+// Unpublished compatibility project with the same driver as the exact stored-procedure runtime.
+// Replace the inherited JDBC 3.x dependency with JDBC 4.x in this project only.
 lazy val jdbc4Compat: Project = (project in file("jdbc4-compat"))
   .dependsOn(root)
   .settings(
@@ -510,8 +480,11 @@ lazy val jdbc4Compat: Project = (project in file("jdbc4-compat"))
     crossScalaVersions := (root / crossScalaVersions).value,
     // Only for local pre-release validation of an explicit -Dsnowpark.jdbcVersionExact override.
     resolvers ++= localJdbcResolvers,
-    libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.19" % Test,
-    // The structured-value cases that the root project's Jdbc3Session suite runs on JDBC 3.x too.
+    libraryDependencies ++= Seq(
+      "net.snowflake" % jdbcName % jdbcVersionExact,
+      "org.scalatest" %% "scalatest" % "3.2.19" % Test),
+    dependencyOverrides += "net.snowflake" % jdbcName % jdbcVersionExact,
+    // Shared fixtures for the structured-value tests.
     Test / unmanagedSources += (root / baseDirectory).value / "src" / "test" / "scala" /
       "com" / "snowflake" / "snowpark" / "internal" / "jdbc" / "StructuredParityCases.scala",
     publish / skip := true,
@@ -519,7 +492,7 @@ lazy val jdbc4Compat: Project = (project in file("jdbc4-compat"))
     Test / javaOptions ++= Seq(
       s"-Dsnowpark.expectedJdbcJar=$exactJdbcJarName",
       s"-Dsnowpark.expectedJdbcGav=net.snowflake:$jdbcName:$jdbcVersionExact",
-      s"-Dsnowpark.legacyJdbcVersion=$jdbcVersion",
+      s"-Dsnowpark.expectedClientJdbcGav=net.snowflake:$jdbcName:$jdbcVersion",
       s"-Dsnowpark.exactRuntimeMetadataPath=$exactRuntimeMetadataPath",
       s"-Dsnowpark.pomFile=${(root / makePom).value.getAbsolutePath}"))
 

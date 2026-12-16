@@ -9,17 +9,17 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
 
 /**
- * Structured columns that must reach Snowpark as the same values whichever driver and session
- * produced them. The Jdbc3Session suite and the Jdbc4Session suite (in the jdbc4Compat project,
- * which compiles this file as well) each feed every case through their own session, from their own
- * driver's representation of the value, and compare the result with `expected`.
+ * Structured columns that `Jdbc4Session` must turn into the values below, and the builders of their
+ * declared types. (`Jdbc3Session` reads structured values with the legacy reader, whose results
+ * differ in places on purpose, so these cases are not run against it.) The Jdbc4Session suite (in
+ * the jdbc4Compat project, which compiles this file) feeds every case through the session from the
+ * driver's value and compares the result with `expected`.
  *
  * A case has three parts:
  *   - `column`: the column's declared type. An unnamed field (an array element or a map key or
- *     value) is called "": JDBC 3.x reports an empty name and JDBC 4.x null, and both are accepted.
- *   - `sessionValue`: the JDK value that [[SnowflakeSession.getStructuredObject]] returns for the
- *     column, which is what JDBC 4.x's `getStructuredValue` documents and what Jdbc3Session
- *     converts the JDBC 3.x value to.
+ *     value) is called "": JDBC 4.x reports null, which is accepted as well.
+ *   - `sessionValue`: the JDK value that the JDBC 4.x driver's `getStructuredValue` returns for the
+ *     column.
  *   - `expected`: what Snowpark makes of it, in the shape described by [[normalize]].
  */
 object StructuredParityCases {

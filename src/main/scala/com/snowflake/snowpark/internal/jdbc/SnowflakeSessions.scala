@@ -7,27 +7,26 @@ import com.snowflake.snowpark.internal.jdbc3.Jdbc3Session
 import com.snowflake.snowpark.internal.jdbc4.Jdbc4Session
 
 /**
- * Chooses the [[SnowflakeSession]] implementation for the JDBC driver generation on the class path.
+ * Chooses the [[SnowflakeSession]] implementation. A client always gets a `Jdbc3Session`. A stored
+ * procedure gets the session of the generation of the connection that its runtime created.
  *
  * This object and the code that calls it must run on a class path that has only JDBC 3.x, or only
- * JDBC 4.x, so it never mentions a driver class directly: the driver is recognized by the names of
- * its public classes, which are looked up without initializing or linking them. `Jdbc4Session` and
- * `Jdbc3Session` link their driver classes only when one of their methods is first called, which
- * happens only for the generation that was selected here.
+ * JDBC 4.x, so it never mentions a driver class directly: a stored-procedure connection is
+ * recognized by the names of the driver's public classes, which are looked up without initializing
+ * or linking them. `Jdbc4Session` and `Jdbc3Session` link their driver classes only when one of
+ * their methods is first called, which happens only for the generation that was selected here.
  */
 private[snowpark] object SnowflakeSessions {
 
-  // What identifies a JDBC 4.x driver: the public interface of its connection, and its driver
-  // class, in the `net.snowflake.client.api` package that JDBC 3.x does not have.
+  // What identifies a JDBC 4.x connection: the public interface of the driver's connection, in the
+  // `net.snowflake.client.api` package that JDBC 3.x does not have.
   private val Jdbc4ConnectionInterface = "net.snowflake.client.api.connection.SnowflakeConnection"
-  private val Jdbc4DriverClass = "net.snowflake.client.api.driver.SnowflakeDriver"
   private val Jdbc4ResultSetInterface = "net.snowflake.client.api.resultset.SnowflakeResultSet"
 
   // What identifies a JDBC 3.x connection.
   private val Jdbc3ConnectionClass = "net.snowflake.client.jdbc.SnowflakeConnectionV1"
 
-  // The first JDBC 4.x release with the public APIs that `Jdbc4Session` uses: structured values and
-  // the client application identity.
+  // The first JDBC 4.x release with the public APIs that `Jdbc4Session` uses (structured values).
   val MinimumJdbc4Version = "4.5.0"
 
   private def loadClass(name: String): Option[Class[_]] =
@@ -46,10 +45,6 @@ private[snowpark] object SnowflakeSessions {
       }
     }
 
-  /** Whether the JDBC 4.x public API is on the class path, whatever its version. */
-  private[snowpark] def isJdbc4OnClassPath: Boolean =
-    loadClass(Jdbc4DriverClass).isDefined && loadClass(Jdbc4ConnectionInterface).isDefined
-
   // The JDBC 4.x classes that Jdbc4Session needs exist in every release that has the API at all,
   // except for the members added in MinimumJdbc4Version; probe the structured-value getter.
   private def requireJdbc4Version(): Unit =
@@ -60,19 +55,12 @@ private[snowpark] object SnowflakeSessions {
     }
 
   /**
-   * The session of a client connection that Snowpark opens. A JDBC 4.x driver on the class path
-   * opens an ordinary connection; otherwise Snowpark logs in with the JDBC 3.x driver.
-   *
-   * @throws IllegalStateException
-   *   if the JDBC 4.x driver on the class path is older than [[MinimumJdbc4Version]].
+   * The session of a client connection that Snowpark opens. Clients always log in with the JDBC 3.x
+   * driver as the Snowpark application; only stored procedures can use a JDBC 4.x connection, which
+   * the runtime opens (see [[forStoredProcedure]]).
    */
   def createClientSession(connURL: String, connParam: Properties): SnowflakeSession =
-    if (isJdbc4OnClassPath) {
-      requireJdbc4Version()
-      Jdbc4Session.createClientSession(connURL, connParam)
-    } else {
-      Jdbc3Session.createClientSession(connURL, connParam)
-    }
+    Jdbc3Session.createClientSession(connURL, connParam)
 
   /**
    * The session of a stored-procedure call on `connection`, which the runtime created: a

@@ -7,7 +7,7 @@
 #
 # This is the same content that is packaged in the Snowpark jar at
 # META-INF/snowflake/snowpark-exact-runtime.properties. Packaging automation should consume
-# it instead of hard-coding a JDBC version; `jdbcVersionExact` is the only hand-edited JDBC version.
+# it instead of hard-coding the JDBC version for the exact stored-procedure runtime.
 #
 # Usage: scripts/exact-runtime-metadata.sh [OUTPUT_FILE]
 # Set SNOWPARK_FIPS=true for the FIPS artifact. Only KEY=VALUE lines go to stdout (or OUTPUT_FILE).

@@ -8,13 +8,12 @@ import java.util.Properties
 
 import javax.xml.parsers.DocumentBuilderFactory
 
-import com.snowflake.snowpark.SnowparkClientException
 import com.snowflake.snowpark.internal.jdbc.SnowflakeSessions
 import org.scalatest.funsuite.AnyFunSuite
 
 import scala.io.Source
 
-// Runs on the production classpath of the regular client: Snowpark plus only the exact JDBC 4.x
+// Runs on the exact stored-procedure classpath: Snowpark plus only the JDBC 4.x
 // driver (`jdbcVersionExact` in build.sbt), which Snowpark uses through its public API. See
 // jdbc4Compat in build.sbt.
 class Jdbc4CompatSuite extends AnyFunSuite {
@@ -53,13 +52,9 @@ class Jdbc4CompatSuite extends AnyFunSuite {
     val driver = DriverManager.getDriver("jdbc:snowflake://example.snowflakecomputing.com")
     assert(location(driver.getClass).endsWith("/" + expectedJar))
     assert(driver.getMajorVersion == 4)
-    // JDBC 3.x classes, used only by the legacy Jdbc3Session fallback, are absent
+    // JDBC 3.x classes, used by Jdbc3Session (every client and legacy stored procedures), are absent
     intercept[ClassNotFoundException](
       Class.forName("net.snowflake.client.jdbc.SnowflakeConnectionV1"))
-  }
-
-  test("Snowpark selects the JDBC 4.x session on this classpath") {
-    assert(SnowflakeSessions.isJdbc4OnClassPath)
   }
 
   test("the driver has the public APIs that Jdbc4Session needs") {
@@ -83,13 +78,12 @@ class Jdbc4CompatSuite extends AnyFunSuite {
       classOf[String])
   }
 
-  test("a client session goes to the JDBC 4.x driver instead of the JDBC 3.x fallback") {
-    // The JDBC 3.x fallback needs classes that are absent here, so reaching the driver is the
-    // only way to get Snowpark's invalid-connect-string error.
-    val e = intercept[SnowparkClientException] {
+  test("a client session is always JDBC 3.x, whose classes are absent on this classpath") {
+    // Clients are not opened with the JDBC 4.x driver: the JDBC 3.x opener cannot link here, and
+    // the connect string is never reached.
+    intercept[LinkageError] {
       SnowflakeSessions.createClientSession("not-a-snowflake-url", new Properties())
     }
-    assert(e.errorCode == "0405", e.getMessage)
   }
 
   test("the exact-runtime resource matches jdbcVersionExact and the classpath driver jar") {
@@ -104,7 +98,7 @@ class Jdbc4CompatSuite extends AnyFunSuite {
     assert(props.getProperty("JDBC_SHA256") == sha256(exactJar))
   }
 
-  test("the published POM depends on exactly the jdbcVersionExact driver") {
+  test("the published client POM depends only on the JDBC 3.x client driver") {
     val doc = DocumentBuilderFactory
       .newInstance()
       .newDocumentBuilder()
@@ -124,10 +118,9 @@ class Jdbc4CompatSuite extends AnyFunSuite {
             fields.getOrElse("scope", "compile"))
       } else None
     }
-    // only the exact driver, with compile scope, and never the legacy 3.x one
-    assert(snowflake == Seq(expectedGav -> "compile"))
-    val pom = Source.fromFile(sys.props("snowpark.pomFile"), StandardCharsets.UTF_8.name).mkString
-    assert(!pom.contains(sys.props("snowpark.legacyJdbcVersion")))
-    assert(!pom.contains("jdbc3-legacy"))
+    assert(snowflake == Seq(sys.props("snowpark.expectedClientJdbcGav") -> "compile"))
+    val source = Source.fromFile(sys.props("snowpark.pomFile"), StandardCharsets.UTF_8.name)
+    try assert(!source.mkString.contains("jdbc4-exact"))
+    finally source.close()
   }
 }

@@ -8,11 +8,11 @@ import java.sql.{Connection, PreparedStatement, ResultSet, ResultSetMetaData, St
  * on top of `java.sql`. Everything Snowpark asks of the driver goes through this trait, so only its
  * implementations know which JDBC driver generation is on the class path:
  *
- *   - `Jdbc4Session` (package `jdbc4`) wraps any JDBC 4.x `java.sql.Connection`. It is the only
- *     JDBC 4.x implementation and serves clients and stored procedures alike. It uses nothing but
- *     `java.sql` and the driver's public `net.snowflake.client.api` package.
- *   - `Jdbc3Session` (package `jdbc3`) wraps a JDBC 3.x connection. It is a legacy fallback for
- *     clients on JDBC 3.x and for the legacy stored-procedure runtime.
+ *   - `Jdbc4Session` (package `jdbc4`) wraps the JDBC 4.x `java.sql.Connection` of a stored
+ *     procedure. It is the only JDBC 4.x implementation. It uses nothing but `java.sql` and the
+ *     driver's public `net.snowflake.client.api` package.
+ *   - `Jdbc3Session` (package `jdbc3`) wraps a JDBC 3.x connection. It is the session of every
+ *     client that Snowpark opens, and of the legacy stored-procedure runtime.
  *
  * The trait is internal to Snowpark: it is not a public or cross-repository contract. Methods that
  * accept a [[Statement]], [[ResultSet]] or [[ResultSetMetaData]] expect objects created from this
@@ -80,22 +80,19 @@ private[snowpark] trait SnowflakeSession {
   def getColumnFields(metadata: ResultSetMetaData, column: Int): List[FieldMetadata]
 
   /**
-   * The value of the structured column `column` (1-based) in the current row as plain JDK values,
-   * decoded recursively from the column's declared type:
-   *
-   *   - `ARRAY(T)`: a `java.util.List`;
-   *   - `MAP(K, V)`: a `java.util.Map` from keys to values;
-   *   - typed `OBJECT(...)`: a `java.util.Map` from each declared field name to its value, matched
-   *     by name;
-   *   - untyped `ARRAY`, `OBJECT` and `VARIANT` at any level: the JSON text as a `String`;
-   *   - scalars: the value the driver returns for a top-level column of that type, with DATE, TIME
-   *     and TIMESTAMP as `java.sql.Date`, `java.sql.Time` and `java.sql.Timestamp`;
-   *   - SQL `NULL`: `null` at any level.
-   *
-   * The shape of the collections carries no information: `Session` and `Row` conventions are
-   * applied by `SnowflakeResultSetExt`, not by the session.
+   * Whether the value of column `column` (1-based) in the current row is SQL `NULL`. It looks at
+   * the raw value, because a typed getter turns a null into a default such as `0` or `false`.
    */
-  def getStructuredObject(resultSet: ResultSet, column: Int): AnyRef
+  def isNull(resultSet: ResultSet, column: Int): Boolean
+
+  /**
+   * The Snowpark value of the structured column `column` (1-based) in the current row: an ARRAY, a
+   * MAP, a typed OBJECT or a scalar nested in one, as a `Seq`, `Map` or `Row` of Snowpark values,
+   * or `null` for SQL `NULL`. How the driver's representation is converted is up to the session:
+   * `Jdbc3Session` keeps exactly what Snowpark did before it supported JDBC 4.x, while
+   * `Jdbc4Session` normalizes the driver's plain JDK values with `SnowflakeResultSetExt.convert`.
+   */
+  def getStructuredValue(resultSet: ResultSet, column: Int): Any
 
   /** Whether `error` was raised by Snowflake's driver, as opposed to by the JDK or the network. */
   def isSnowflakeError(error: Throwable): Boolean

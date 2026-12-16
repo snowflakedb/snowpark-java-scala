@@ -7,9 +7,8 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import scala.collection.mutable.ArrayBuffer
 
-// The conversion of structured values, which does not depend on the driver: it works on the plain
-// JDK values that every SnowflakeSession returns (see StructuredParityCases for the cases that
-// both drivers must agree on).
+// The stored-procedure JDBC 4.x conversion of plain JDK values. Jdbc3SessionSuite exercises the
+// separate legacy reader, including the cases where it intentionally produces different results.
 class SnowflakeResultSetExtSuite extends AnyFunSuite {
 
   private def convert(value: Any, column: FieldMetadata, nested: Boolean = false): Any =
