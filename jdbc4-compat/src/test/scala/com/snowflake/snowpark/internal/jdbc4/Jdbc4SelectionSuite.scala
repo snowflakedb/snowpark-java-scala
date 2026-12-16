@@ -151,4 +151,29 @@ class Jdbc4SelectionSuite extends AnyFunSuite with BeforeAndAfterEach {
     // the runtime closes the connection, never Snowpark
     assert(connection.named("close").isEmpty)
   }
+
+  test("dropTempObjects ignores SQL error 2003 on the open connection, and reports the others") {
+    val meta = driverMetaData { case ("getColumnCount", Nil) => Integer.valueOf(0) }
+    val resultSet = driverResultSet { case ("getMetaData", Nil) => meta.instance }
+    val statement = driverStatement { case ("executeQuery", Nil) => resultSet.instance }
+    val other = new java.sql.SQLException("cannot drop", "42000", 2004)
+    val connection = driverConnection {
+      case ("prepareStatement", List(sql: String)) if sql.toLowerCase.contains("t1") =>
+        throw new java.sql.SQLException("schema does not exist", "02000", 2003)
+      case ("prepareStatement", List(sql: String)) if sql.toLowerCase.contains("t2") =>
+        throw other
+      case ("prepareStatement", List(_: String)) => statement.instance
+      case ("getSessionID", Nil) => "sproc-session"
+    }
+    val session = StoredProcSessionFactory.fromJdbcConnection(connection.instance)
+    Seq("T1", "T2", "T3").foreach { name =>
+      session.recordTempObjectIfNecessary(TempObjectType.Table, s"db.s.$name", TempType.Temporary)
+    }
+
+    val e = intercept[java.sql.SQLException](StoredProcSessionFactory.dropTempObjects(session))
+    assert(e eq other)
+    assert(connection.named("prepareStatement").size == 3)
+    assert(session.getTempObjectMap.keySet.toSet == Set("db.s.T2"))
+    assert(connection.named("close").isEmpty)
+  }
 }

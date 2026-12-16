@@ -24,14 +24,20 @@ class StoredProcSessionFactorySuite extends AnyFunSuite with BeforeAndAfterEach 
   }
 
   // A stored-procedure session over mocks, and the SQL it sent to its connection. A statement
-  // fails when its SQL contains one of `failing`.
-  private def sessionOverMocks(failing: Set[String] = Set.empty) = {
+  // fails when its SQL contains one of `failing`, or throws the very `throwing` instance when its
+  // SQL contains the key.
+  private def sessionOverMocks(
+      failing: Set[String] = Set.empty,
+      throwing: Map[String, Throwable] = Map.empty) = {
     val sql = new java.util.concurrent.CopyOnWriteArrayList[String]()
     val connection = Mockito.mock(classOf[Connection])
     Mockito.when(connection.isClosed).thenReturn(false)
     Mockito.when(connection.prepareStatement(anyString())).thenAnswer { invocation =>
       val query = invocation.getArgument[String](0)
       sql.add(query)
+      throwing.collectFirst { case (marker, error) if query.contains(marker) => error }.foreach {
+        error => throw error
+      }
       if (failing.exists(query.contains)) {
         throw new SQLException(s"cannot run: $query")
       }
@@ -109,6 +115,50 @@ class StoredProcSessionFactorySuite extends AnyFunSuite with BeforeAndAfterEach 
     sql.clear()
     intercept[SQLException](StoredProcSessionFactory.dropTempObjects(session))
     assert(sql.size == 2)
+  }
+
+  test("dropTempObjects ignores SQL error 2003, and still reports and drops the others") {
+    val gone = new SQLException("schema does not exist", "02000", 2003)
+    val other = new SQLException("cannot drop", "42000", 2004)
+    val (session, sql, _) = sessionOverMocks(throwing = Map("T1" -> gone, "T3" -> other))
+    Seq("T1", "T2", "T3", "T4").foreach { name =>
+      session.recordTempObjectIfNecessary(TempObjectType.Table, s"db.s.$name", TempType.Temporary)
+    }
+
+    val e = intercept[SQLException](StoredProcSessionFactory.dropTempObjects(session))
+    assert(e eq other)
+    assert(e.getSuppressed.isEmpty)
+    // every object was tried, and only the failure that is not 2003 stays recorded
+    assert(sql.size == 4)
+    assert(session.getTempObjectMap.keySet.toSet == Set("db.s.T3"))
+  }
+
+  test("dropTempObjects does not fail when every drop fails with SQL error 2003") {
+    val gone = new SQLException("database does not exist", "02000", 2003)
+    val (session, sql, _) = sessionOverMocks(throwing = Map("T" -> gone))
+    Seq("T1", "T2").foreach { name =>
+      session.recordTempObjectIfNecessary(TempObjectType.Table, s"db.s.$name", TempType.Temporary)
+    }
+
+    StoredProcSessionFactory.dropTempObjects(session)
+
+    assert(sql.size == 2)
+    assert(session.getTempObjectMap.isEmpty)
+  }
+
+  test("dropTempObjects survives one throwable thrown for several objects") {
+    val same = new SQLException("cannot drop", "42000", 2004)
+    val (session, sql, _) = sessionOverMocks(throwing = Map("T" -> same))
+    Seq("T1", "T2", "T3").foreach { name =>
+      session.recordTempObjectIfNecessary(TempObjectType.Table, s"db.s.$name", TempType.Temporary)
+    }
+
+    // no IllegalArgumentException from the throwable suppressing itself, and every drop is tried
+    val e = intercept[SQLException](StoredProcSessionFactory.dropTempObjects(session))
+    assert(e eq same)
+    assert(e.getSuppressed.isEmpty)
+    assert(sql.size == 3)
+    assert(session.getTempObjectMap.size == 3)
   }
 
   test("dropTempObjects rejects null") {

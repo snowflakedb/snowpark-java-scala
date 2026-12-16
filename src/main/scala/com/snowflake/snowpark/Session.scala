@@ -1384,12 +1384,20 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
     }
   }
 
+  // Vendor error code of the SQL error for a database or schema that is dropped or cannot be
+  // accessed. Dropping a temporary object under it is a no-op, as in the stored-procedure
+  // runtime's DropTempObject.
+  private val DOMAIN_OBJECT_NOT_EXIST_CODE = 2003
+
   /**
    * This api is for Stored Procedure internal usage only. Do not call this api.
    *
    * Drops every tracked temporary object and forgets the ones it dropped, so a second call only
-   * retries the failures. A failure does not stop the remaining drops: the first failure is
-   * rethrown after all objects were tried, with the later failures attached as suppressed.
+   * retries the failures. A drop that fails with a SQL error of vendor error code 2003 (the object
+   * cannot be accessed any more, for example because its schema or database was dropped) is not a
+   * failure: the object is forgotten and nothing is reported. Any other failure does not stop the
+   * remaining drops: the first one is rethrown after all objects were tried, with the later
+   * distinct ones attached as suppressed.
    */
   private[snowpark] def dropAllTempObjects(): Unit = {
     var failure: Option[Throwable] = None
@@ -1398,11 +1406,20 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
         this.runQuery(s"drop $objectType if exists $name", true)
         tempObjectsMap.remove(name)
       } catch {
+        case e: java.sql.SQLException if e.getErrorCode == DOMAIN_OBJECT_NOT_EXIST_CODE =>
+          tempObjectsMap.remove(name)
         case t: Throwable =>
-          logError(s"Failed to drop temporary $objectType $name: ${t.getMessage}")
+          // Reporting must never end the cleanup, so a failing log is ignored.
+          try {
+            logError(s"Failed to drop temporary $objectType $name: ${t.getMessage}")
+          } catch {
+            case _: Throwable =>
+          }
           failure match {
-            case Some(first) => first.addSuppressed(t)
             case None => failure = Some(t)
+            // A throwable cannot suppress itself, and the same one may be thrown more than once.
+            case Some(first) =>
+              if ((t ne first) && !first.getSuppressed.exists(_ eq t)) first.addSuppressed(t)
           }
       }
     }
