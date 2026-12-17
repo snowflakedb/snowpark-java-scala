@@ -104,7 +104,7 @@ class SnowflakeResultSetExtSuite extends AnyFunSuite {
   test("a scale-zero DECIMAL map key keeps the JDBC 3.x string shape without rounding") {
     val column = map(decimal(38, 0), varchar())
     val converted = convert(jmap(tooBig -> "big", new java.math.BigDecimal(5) -> "five"), column)
-    assert(converted == Map("9223372036854775808" -> "big", "5" -> "five"))
+    assert(converted == Map(tooBig.toPlainString -> "big", "5" -> "five"))
     assert(convert(jlist(tooBig), array(decimal(38, 0))) == ArrayBuffer[Any](tooBig))
     // a synthetic map with a non-zero scale retains the decimal value
     val scaled = new java.math.BigDecimal("1.25")
