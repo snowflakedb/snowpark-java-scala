@@ -20,6 +20,7 @@ import net.snowflake.client.jdbc.telemetry.TelemetryUtil
 import net.snowflake.client.jdbc.{
   SnowflakeConnectString,
   SnowflakeConnectionV1,
+  SnowflakeDriver,
   SnowflakePreparedStatement,
   SnowflakeReauthenticationRequest,
   SnowflakeResultSet,
@@ -53,6 +54,12 @@ private[snowpark] class Jdbc3Session private (
   override def isStoredProcedure: Boolean = storedProcedure
 
   override def getSessionId: String = connection.getSessionID
+
+  // What Snowpark has always reported with the session info: the driver's own static version and
+  // class, which can differ from the connection's metadata and class.
+  override def getDriverVersion: String = SnowflakeDriver.implementVersion
+
+  override def getDriverClass: Class[_] = classOf[SnowflakeDriver]
 
   override def getDatabase: String = connection.getSFBaseSession.getDatabase
 

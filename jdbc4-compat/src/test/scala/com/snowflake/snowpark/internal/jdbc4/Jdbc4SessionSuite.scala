@@ -54,6 +54,21 @@ class Jdbc4SessionSuite extends AnyFunSuite {
       connection.named("submitTelemetry") == List(("submitTelemetry", List("{\"type\":\"x\"}"))))
   }
 
+  test("the driver version and class come from the connection, never from a JDBC 3.x class") {
+    val metaData = fake[java.sql.DatabaseMetaData](classOf[java.sql.DatabaseMetaData]) {
+      case ("getDriverVersion", Nil) => "4.5.0-SNAPSHOT"
+    }
+    val connection = driverConnection { case ("getMetaData", Nil) => metaData.instance }
+    val session = Jdbc4Session.forStoredProcedure(connection.instance)
+    assert(session.getDriverVersion == "4.5.0-SNAPSHOT")
+    assert(session.getDriverClass == connection.instance.getClass)
+    // the JDBC 3.x driver class that getSessionInfo reports for JDBC 3.x sessions is not available
+    intercept[ClassNotFoundException](Class.forName("net.snowflake.client.jdbc.SnowflakeDriver"))
+
+    val unavailable = driverConnection { case ("getMetaData", Nil) => throw new SQLException("x") }
+    assert(Jdbc4Session.forStoredProcedure(unavailable.instance).getDriverVersion == "unknown")
+  }
+
   test("uploads and downloads go through the stream configurations") {
     val download = new ByteArrayInputStream(Array[Byte](9))
     val connection = driverConnection { case ("downloadStream", _) => download }

@@ -41,6 +41,11 @@ object Utils extends Logging {
       .findFirstIn(version)
       .getOrElse(throw ErrorMessage.MISC_INVALID_CLIENT_VERSION(version))
 
+  // Date and timestamp input formats that Snowpark used to build literals with. Literals no longer
+  // use them; the constants stay for code that was compiled against them.
+  val DateInputFormat: String = "YYYY-MM-DD"
+  val TimestampInputFormat: String = "YYYY-MM-DD HH24:MI:SS.FF"
+
   // Minimum GS version for us to identify as Snowpark client
   val MinimumGSVersionForSnowparkClientType: String = "5.20.0"
 

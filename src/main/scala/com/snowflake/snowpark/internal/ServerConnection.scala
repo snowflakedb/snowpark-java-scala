@@ -1043,7 +1043,35 @@ private[snowflake] class SnowflakeResultSetExt(data: ResultSet, session: Snowfla
 
 private[snowflake] object SnowflakeResultSetExt {
 
-  private[snowflake] def convert(value: Any, meta: FieldMetadata, nested: Boolean): Any = {
+  private[snowflake] def convert(value: Any, meta: FieldMetadata, nested: Boolean): Any =
+    convertValue(value, meta, nested, mapKey = false)
+
+  /**
+   * A NUMBER map key declared BIGINT must be an exact `Long`. JDBC 3.x delivers such a key as a
+   * `String`, which `Jdbc3ResultSetExt` parses with `toLong`, so an out-of-range key fails with a
+   * `NumberFormatException`. JDBC 4.x delivers an out-of-range key as a `BigDecimal` (or
+   * `BigInteger`); truncating it would silently merge or corrupt keys, so it fails the same way.
+   * Values and ARRAY elements keep their long-standing conversion (truncation) on both drivers.
+   */
+  private def exactLongKey(value: Any): Long = {
+    def reject(text: String) = throw new NumberFormatException(s"""For input string: "$text"""")
+    value match {
+      case bd: java.math.BigDecimal =>
+        try bd.longValueExact()
+        catch { case _: ArithmeticException => reject(bd.toPlainString) }
+      case bi: java.math.BigInteger =>
+        try bi.longValueExact()
+        catch { case _: ArithmeticException => reject(bi.toString) }
+      case str: String => str.toLong
+      case n: Number => n.longValue()
+    }
+  }
+
+  private def convertValue(
+      value: Any,
+      meta: FieldMetadata,
+      nested: Boolean,
+      mapKey: Boolean): Any = {
     lazy val fields = meta.fields
     if (value == null) {
       null
@@ -1062,7 +1090,7 @@ private[snowflake] object SnowflakeResultSetExt {
         case "OBJECT" if FieldMetadata.isStructuredMap(fields) =>
           val entries = value.asInstanceOf[java.util.Map[Any, Any]].asScala
           def convertEntry(entry: (Any, Any)): (Any, Any) =
-            convert(entry._1, fields.head, nested = true) ->
+            convertValue(entry._1, fields.head, nested = true, mapKey = true) ->
               convert(entry._2, fields(1), nested = true)
           // Nested maps keep the session's entry order; on Scala 2.12 mapping the top-level map
           // through the mutable map reorders it, and released output depends on both.
@@ -1074,10 +1102,23 @@ private[snowflake] object SnowflakeResultSetExt {
           Row.fromMap(
             fields.map(f => f.name -> convert(values.get(f.name), f, nested = true)).toMap)
         case "NUMBER" if meta.sqlType == java.sql.Types.BIGINT =>
+          if (mapKey) {
+            exactLongKey(value)
+          } else {
+            value match {
+              case str: String => str.toLong // number key in structured map
+              case bd: java.math.BigDecimal => bd.toBigInteger.longValue()
+              case n: Number => n.longValue()
+            }
+          }
+        case "NUMBER"
+            if mapKey && meta.scale == 0 &&
+              (meta.sqlType == java.sql.Types.DECIMAL || meta.sqlType == java.sql.Types.NUMERIC) =>
+          // JDBC 3.x's structured MAP materializes non-BIGINT numeric keys as strings.
+          // Preserve that Snowpark shape without changing the new JDBC API's typed keys.
           value match {
-            case str: String => str.toLong // number key in structured map
-            case bd: java.math.BigDecimal => bd.toBigInteger.longValue()
-            case n: Number => n.longValue()
+            case bd: java.math.BigDecimal => bd.toPlainString
+            case n => n.toString
           }
         case "DOUBLE" | "FLOAT" | "REAL" | "BOOLEAN" | "BINARY" | "NUMBER" => value
         case "VARCHAR" | "VARIANT" => value.toString

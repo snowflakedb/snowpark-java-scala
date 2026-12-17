@@ -27,7 +27,6 @@ import com.snowflake.snowpark.internal.jdbc3.Jdbc3Session
 import net.snowflake.client.jdbc.SnowflakeConnectionV1
 
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.Try
 import scala.collection.JavaConverters._
 import scala.reflect.runtime.universe.TypeTag
 
@@ -90,8 +89,7 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
        | "scala.version" : "${Utils.ScalaVersion}",
        | "jdbc.session.id" : "$sessionId",
        | "os.name" : "${Utils.OSName}",
-       | "jdbc.version" : "${Try(conn.connection.getMetaData.getDriverVersion)
-        .getOrElse("unknown")}",
+       | "jdbc.version" : "${conn.sfSession.getDriverVersion}",
        | "snowpark.library" : "${Utils.escapePath(
         UDFClassPath.snowparkJar.location.getOrElse("snowpark library not found"))}",
        | "scala.library" : "${Utils.escapePath(
@@ -100,7 +98,7 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
           .getOrElse("Scala library not found"))}",
        | "jdbc.library" : "${Utils.escapePath(
         UDFClassPath
-          .getPathForClass(conn.connection.getClass)
+          .getPathForClass(conn.sfSession.getDriverClass)
           .getOrElse("JDBC library not found"))}"
        |}""".stripMargin
 

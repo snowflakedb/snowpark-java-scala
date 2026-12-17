@@ -46,6 +46,71 @@ class SnowflakeResultSetExtSuite extends AnyFunSuite {
     assert(convert("5", column) == 5L)
   }
 
+  private val tooBig = new java.math.BigDecimal("99999999999999999999")
+  private val longMax = new java.math.BigDecimal(Long.MaxValue)
+  private val longMin = new java.math.BigDecimal(Long.MinValue)
+
+  test("a BIGINT map key outside the Long range fails like JDBC 3.x's String key does") {
+    val column = map(bigint(), varchar())
+    // JDBC 3.x delivers the key as a String, which Jdbc3ResultSetExt parses with toLong
+    val legacy = intercept[NumberFormatException](tooBig.toPlainString.toLong)
+    Seq[Any](tooBig, tooBig.toBigInteger, tooBig.negate(), tooBig.toPlainString).foreach { key =>
+      val e = intercept[NumberFormatException](convert(jmap(key -> "v"), column))
+      assert(e.getMessage.contains(tooBig.toPlainString))
+      assert(e.getClass == legacy.getClass)
+    }
+    // one past either end of the range
+    Seq(longMax.add(java.math.BigDecimal.ONE), longMin.subtract(java.math.BigDecimal.ONE))
+      .foreach { key =>
+        intercept[NumberFormatException](convert(jmap(key -> "v"), column))
+      }
+    // a key with a fraction is not an integral Long either
+    intercept[NumberFormatException](convert(jmap(new java.math.BigDecimal("1.5") -> "v"), column))
+  }
+
+  test("a BIGINT map key in the Long range is exact, in every form the driver delivers") {
+    val column = map(bigint(), varchar())
+    val expected = Map[Any, Any](
+      Long.MaxValue -> "max",
+      Long.MinValue -> "min",
+      5L -> "five",
+      7L -> "seven",
+      9L -> "nine")
+    val converted = convert(
+      jmap(
+        longMax -> "max",
+        longMin -> "min",
+        java.lang.Long.valueOf(5) -> "five",
+        Integer.valueOf(7) -> "seven",
+        "9" -> "nine"),
+      column)
+    assert(converted == expected)
+    assert(converted.asInstanceOf[Map[Any, Any]].keys.forall(_.isInstanceOf[Long]))
+  }
+
+  test("the BIGINT map key check applies to nested maps and to the key only") {
+    val inner = map(bigint(), bigint())
+    val outer = map(varchar(), inner)
+    intercept[NumberFormatException](
+      convert(jmap("a" -> jmap(tooBig -> 1L)), outer, nested = false))
+    intercept[NumberFormatException](convert(jlist(jmap(tooBig -> 1L)), array(inner)))
+    // values and array elements keep the conversion that both drivers always had
+    assert(convert(jmap(1L -> tooBig), inner) == Map(1L -> tooBig.toBigInteger.longValue()))
+    assert(
+      convert(jlist(tooBig), array(bigint())).asInstanceOf[ArrayBuffer[Any]] ==
+        ArrayBuffer[Any](tooBig.toBigInteger.longValue()))
+  }
+
+  test("a scale-zero DECIMAL map key keeps the JDBC 3.x string shape without rounding") {
+    val column = map(decimal(38, 0), varchar())
+    val converted = convert(jmap(tooBig -> "big", new java.math.BigDecimal(5) -> "five"), column)
+    assert(converted == Map("9223372036854775808" -> "big", "5" -> "five"))
+    assert(convert(jlist(tooBig), array(decimal(38, 0))) == ArrayBuffer[Any](tooBig))
+    // a synthetic map with a non-zero scale retains the decimal value
+    val scaled = new java.math.BigDecimal("1.25")
+    assert(convert(jmap(scaled -> "x"), map(decimal(10, 2), varchar())) == Map(scaled -> "x"))
+  }
+
   test("a NUMBER with a scale stays a BigDecimal") {
     val value = new java.math.BigDecimal("12.50")
     assert(convert(value, decimal(10, 2)) == value)

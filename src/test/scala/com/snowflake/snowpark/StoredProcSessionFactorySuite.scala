@@ -7,7 +7,7 @@ import com.snowflake.snowpark.internal.analyzer.TempType
 import com.snowflake.snowpark.internal.jdbc.SnowflakeSession
 import com.snowflake.snowpark.internal.jdbc3.Jdbc3Session
 import com.snowflake.snowpark.internal.sproc.StoredProcSessionFactory
-import net.snowflake.client.jdbc.SnowflakeConnectionV1
+import net.snowflake.client.jdbc.{SnowflakeConnectionV1, SnowflakeDriver}
 import org.mockito.ArgumentMatchers.{any, anyInt, anyString}
 import org.mockito.Mockito
 import org.scalatest.BeforeAndAfterEach
@@ -28,7 +28,10 @@ class StoredProcSessionFactorySuite extends AnyFunSuite with BeforeAndAfterEach 
   // SQL contains the key.
   private def sessionOverMocks(
       failing: Set[String] = Set.empty,
-      throwing: Map[String, Throwable] = Map.empty) = {
+      throwing: Map[String, Throwable] = Map.empty,
+      driverVersion: String = "0.0.0",
+      driverClass: Class[_] = classOf[Connection],
+      sessionId: String = "1") = {
     val sql = new java.util.concurrent.CopyOnWriteArrayList[String]()
     val connection = Mockito.mock(classOf[Connection])
     Mockito.when(connection.isClosed).thenReturn(false)
@@ -53,7 +56,39 @@ class StoredProcSessionFactorySuite extends AnyFunSuite with BeforeAndAfterEach 
     Mockito.when(sfSession.isStoredProcedure).thenReturn(true)
     Mockito.when(sfSession.getConnection).thenReturn(connection)
     Mockito.when(sfSession.getColumnFields(any(), anyInt())).thenReturn(Nil)
+    // the session info, which is built when the session is created
+    Mockito.when(sfSession.getDriverVersion).thenReturn(driverVersion)
+    Mockito.when(sfSession.getDriverClass).thenAnswer(_ => driverClass)
+    Mockito.when(sfSession.getSessionId).thenReturn(sessionId)
     (Session.builder.createInternal(Some(sfSession)), sql.asScala, sfSession)
+  }
+
+  test("session info reports the driver version and class that the session names") {
+    val (session, _, _) =
+      sessionOverMocks(
+        driverVersion = "9.8.7",
+        driverClass = classOf[SnowflakeDriver],
+        sessionId = "sid")
+    val info = new com.fasterxml.jackson.databind.ObjectMapper().readTree(session.sessionInfo)
+    assert(info.get("jdbc.version").asText() == "9.8.7")
+    assert(info.get("jdbc.session.id").asText() == "sid")
+    val expectedLibrary = com.snowflake.snowpark.internal.UDFClassPath
+      .getPathForClass(classOf[SnowflakeDriver])
+      .map(com.snowflake.snowpark.internal.Utils.escapePath)
+    assert(expectedLibrary.nonEmpty)
+    assert(info.get("jdbc.library").asText() == expectedLibrary.get)
+  }
+
+  test("a JDBC 3.x session keeps the session info of the legacy driver, not the connection's") {
+    // the mocked connection class and metadata differ from the driver's static version and class
+    val connection = Mockito.mock(classOf[SnowflakeConnectionV1])
+    val metaData = Mockito.mock(classOf[java.sql.DatabaseMetaData])
+    Mockito.when(metaData.getDriverVersion).thenReturn("not.the.implementation.version")
+    Mockito.when(connection.getMetaData).thenReturn(metaData)
+    val session = Jdbc3Session.forStoredProcedure(connection)
+    assert(session.getDriverVersion == SnowflakeDriver.implementVersion)
+    assert(session.getDriverClass == classOf[SnowflakeDriver])
+    assert(session.getDriverClass != connection.getClass)
   }
 
   test("fromJdbcConnection wraps a JDBC 3.x connection in a stored-procedure Jdbc3Session") {

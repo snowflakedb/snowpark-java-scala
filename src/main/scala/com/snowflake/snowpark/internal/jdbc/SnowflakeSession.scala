@@ -31,6 +31,22 @@ private[snowpark] trait SnowflakeSession {
 
   def getSessionId: String
 
+  /**
+   * The version of the JDBC driver, as reported by `Session.getSessionInfo`. `Jdbc3Session` reports
+   * the driver's implementation version, as Snowpark always did; the default asks the connection's
+   * metadata and never loads a driver class of another generation.
+   */
+  def getDriverVersion: String =
+    try getConnection.getMetaData.getDriverVersion
+    catch { case scala.util.control.NonFatal(_) => "unknown" }
+
+  /**
+   * A class of the JDBC driver, whose location `Session.getSessionInfo` reports as the driver
+   * library. `Jdbc3Session` reports `SnowflakeDriver`, as Snowpark always did; the default is the
+   * class of the connection.
+   */
+  def getDriverClass: Class[_] = getConnection.getClass
+
   def getDatabase: String
 
   def getSchema: String
