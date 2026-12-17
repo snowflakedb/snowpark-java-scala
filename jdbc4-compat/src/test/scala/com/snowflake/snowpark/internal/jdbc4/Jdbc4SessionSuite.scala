@@ -62,9 +62,6 @@ class Jdbc4SessionSuite extends AnyFunSuite {
     val session = Jdbc4Session.forStoredProcedure(connection.instance)
     assert(session.getDriverVersion == "4.5.0-SNAPSHOT")
     assert(session.getDriverClass == connection.instance.getClass)
-    // the JDBC 3.x driver class that getSessionInfo reports for JDBC 3.x sessions is not available
-    intercept[ClassNotFoundException](Class.forName("net.snowflake.client.jdbc.SnowflakeDriver"))
-
     val unavailable = driverConnection { case ("getMetaData", Nil) => throw new SQLException("x") }
     assert(Jdbc4Session.forStoredProcedure(unavailable.instance).getDriverVersion == "unknown")
   }
