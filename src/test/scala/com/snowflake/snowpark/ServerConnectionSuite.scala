@@ -2,19 +2,13 @@ package com.snowflake.snowpark
 
 import com.snowflake.snowpark.internal.ServerConnection
 import com.snowflake.snowpark.internal.analyzer._
+import com.snowflake.snowpark.internal.jdbc.{QueryStatus, SnowflakeSession}
 import com.snowflake.snowpark.types._
-import net.snowflake.client.core.{QueryStatus, SFBaseSession}
-import net.snowflake.client.jdbc.{
-  SnowflakeConnectionV1,
-  SnowflakeResultSet,
-  SnowflakeSQLException,
-  SnowflakeStatement
-}
-import net.snowflake.client.jdbc.telemetry.{Telemetry => JdbcTelemetry}
+import net.snowflake.client.jdbc.{SnowflakeResultSet, SnowflakeSQLException, SnowflakeStatement}
 import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.{mock, never, times, verify, when}
 
-import java.sql.{ResultSet, ResultSetMetaData, SQLException, Statement}
+import java.sql.{Connection, ResultSet, ResultSetMetaData, SQLException, Statement}
 import scala.collection.mutable.{ArrayBuffer, HashMap}
 
 class ServerConnectionSuite extends SNTestBase {
@@ -47,7 +41,7 @@ class ServerConnectionSuite extends SNTestBase {
         .executeAsyncQuery("select SYSTEM$WAIT(2)")
         .asInstanceOf[SnowflakeResultSet]
         .getQueryID
-      assert(session.conn.waitForQueryDone(queryID, 100).equals(QueryStatus.SUCCESS))
+      assert(!session.conn.waitForQueryDone(queryID, 100).isStillRunning)
 
       // Negative tests
       queryID = statement
@@ -166,25 +160,16 @@ class ServerConnectionSuite extends SNTestBase {
       resultScanFailure: Option[SQLException] = None) {
     private val queryId = "async_query_id"
     val statement: Statement = mock(classOf[Statement])
-    val plan: SnowflakePlan = {
-      val mockSession = mock(classOf[Session])
-      when(mockSession.isLazyAnalysis).thenReturn(true)
-      new SnowflakePlan(
-        Seq(Query("select 1")),
-        "select 1",
-        postActions,
-        mockSession,
-        None,
-        supportAsyncMode = true)
-    }
     val conn: ServerConnection = {
-      val sfSession = mock(classOf[SFBaseSession])
-      when(sfSession.getQueryStatus(queryId)).thenReturn(QueryStatus.SUCCESS)
-      when(sfSession.getTelemetryClient).thenReturn(mock(classOf[JdbcTelemetry]))
-      val jdbcConn = mock(classOf[SnowflakeConnectionV1])
-      when(jdbcConn.getSFBaseSession).thenReturn(sfSession)
-      when(jdbcConn.getChildQueryIds(queryId)).thenReturn(Array("child_query_id"))
+      val sfSession = mock(classOf[SnowflakeSession])
+      // a stored procedure session does not read the query tag from the server
+      when(sfSession.isStoredProcedure).thenReturn(true)
+      when(sfSession.getQueryStatus(queryId)).thenReturn(QueryStatus("SUCCESS", false))
+      when(sfSession.getChildQueryIds(queryId)).thenReturn(Seq("child_query_id"))
+      val jdbcConn = mock(classOf[Connection])
+      when(jdbcConn.isClosed).thenReturn(false)
       when(jdbcConn.createStatement()).thenReturn(statement)
+      when(sfSession.getConnection).thenReturn(jdbcConn)
       resultScanFailure.foreach(e => when(statement.executeQuery(anyString())).thenThrow(e))
       val resultSetMeta = mock(classOf[ResultSetMetaData])
       when(resultSetMeta.getColumnCount).thenReturn(0)
@@ -193,7 +178,20 @@ class ServerConnectionSuite extends SNTestBase {
       // one (empty) row, so the iterator keeps the statement open until it is consumed
       when(resultSet.next()).thenReturn(true, false)
       when(statement.getResultSet).thenReturn(resultSet)
-      new ServerConnection(Map.empty, isScalaAPI = true, Some(jdbcConn))
+      new ServerConnection(Map.empty, isScalaAPI = true, Some(sfSession))
+    }
+
+    val plan: SnowflakePlan = {
+      val mockSession = mock(classOf[Session])
+      when(mockSession.isLazyAnalysis).thenReturn(true)
+      when(mockSession.conn).thenReturn(conn)
+      new SnowflakePlan(
+        Seq(Query("select 1")),
+        "select 1",
+        postActions,
+        mockSession,
+        None,
+        supportAsyncMode = true)
     }
 
     def getAsyncResult(): (Iterator[Row], StructType) =

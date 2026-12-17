@@ -22,7 +22,9 @@ import com.snowflake.snowpark.internal.Utils.{
   getTableFunctionExpression,
   randomNameForTempObject
 }
-import net.snowflake.client.jdbc.{SnowflakeConnectionV1, SnowflakeDriver, SnowflakeSQLException}
+import com.snowflake.snowpark.internal.jdbc.SnowflakeSession
+import com.snowflake.snowpark.internal.jdbc3.Jdbc3Session
+import net.snowflake.client.jdbc.SnowflakeConnectionV1
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.collection.JavaConverters._
@@ -87,7 +89,7 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
        | "scala.version" : "${Utils.ScalaVersion}",
        | "jdbc.session.id" : "$sessionId",
        | "os.name" : "${Utils.OSName}",
-       | "jdbc.version" : "${SnowflakeDriver.implementVersion}",
+       | "jdbc.version" : "${conn.sfSession.getDriverVersion}",
        | "snowpark.library" : "${Utils.escapePath(
         UDFClassPath.snowparkJar.location.getOrElse("snowpark library not found"))}",
        | "scala.library" : "${Utils.escapePath(
@@ -96,7 +98,7 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
           .getOrElse("Scala library not found"))}",
        | "jdbc.library" : "${Utils.escapePath(
         UDFClassPath
-          .getPathForClass(classOf[net.snowflake.client.jdbc.SnowflakeDriver])
+          .getPathForClass(conn.sfSession.getDriverClass)
           .getOrElse("JDBC library not found"))}"
        |}""".stripMargin
 
@@ -458,7 +460,8 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
         Utils
           .withRetry(
             maxFileUploadRetryCount,
-            s"Uploading jar file $targetPrefix $targetFileName $stageLocation $uri") {
+            s"Uploading jar file $targetPrefix $targetFileName $stageLocation $uri",
+            conn.sfSession.isSnowflakeError) {
             val file = new File(uri)
             val inputStream = new FileInputStream(file)
             try {
@@ -1379,13 +1382,46 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
     }
   }
 
+  // Vendor error code of the SQL error for a database or schema that is dropped or cannot be
+  // accessed. Dropping a temporary object under it is a no-op, as in the stored-procedure
+  // runtime's DropTempObject.
+  private val DOMAIN_OBJECT_NOT_EXIST_CODE = 2003
+
   /**
    * This api is for Stored Procedure internal usage only. Do not call this api.
+   *
+   * Drops every tracked temporary object and forgets the ones it dropped, so a second call only
+   * retries the failures. A drop that fails with a SQL error of vendor error code 2003 (the object
+   * cannot be accessed any more, for example because its schema or database was dropped) is not a
+   * failure: the object is forgotten and nothing is reported. Any other failure does not stop the
+   * remaining drops: the first one is rethrown after all objects were tried, with the later
+   * distinct ones attached as suppressed.
    */
   private[snowpark] def dropAllTempObjects(): Unit = {
-    tempObjectsMap.foreach(v => {
-      this.runQuery(s"drop ${v._2} if exists ${v._1}", true)
-    })
+    var failure: Option[Throwable] = None
+    tempObjectsMap.foreach { case (name, objectType) =>
+      try {
+        this.runQuery(s"drop $objectType if exists $name", true)
+        tempObjectsMap.remove(name)
+      } catch {
+        case e: java.sql.SQLException if e.getErrorCode == DOMAIN_OBJECT_NOT_EXIST_CODE =>
+          tempObjectsMap.remove(name)
+        case t: Throwable =>
+          // Reporting must never end the cleanup, so a failing log is ignored.
+          try {
+            logError(s"Failed to drop temporary $objectType $name: ${t.getMessage}")
+          } catch {
+            case _: Throwable =>
+          }
+          failure match {
+            case None => failure = Some(t)
+            // A throwable cannot suppress itself, and the same one may be thrown more than once.
+            case Some(first) =>
+              if ((t ne first) && !first.getSuppressed.exists(_ eq t)) first.addSuppressed(t)
+          }
+      }
+    }
+    failure.foreach(throw _)
   }
 
   // For test
@@ -1432,7 +1468,7 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
       conn.runQuery(s"DESCRIBE TABLE $tableName")
       true
     } catch {
-      case _: SnowflakeSQLException => false
+      case conn.SnowflakeError(_) => false
     }
   }
 
@@ -1481,13 +1517,14 @@ object Session extends Logging {
   }
 
   /**
-   * This api is for Stored Procedure internal usage only. Do not create a Session with this api.
+   * Stored procedure entry point for the legacy runtime, which passes its JDBC 3.x connection. Do
+   * not create a Session with this api.
    *
    * @return
    *   [[Session]]
    */
   private[snowpark] def apply(connection: SnowflakeConnectionV1): Session = {
-    Session.builder.createInternal(Some(connection))
+    Session.builder.createInternal(Some(Jdbc3Session.forStoredProcedure(connection)))
   }
 
   private[snowpark] def loadConfFromFile(configFile: String): Map[String, String] = {
@@ -1706,7 +1743,7 @@ object Session extends Logging {
       Session.getActiveSession.getOrElse(create)
     }
 
-    private[snowpark] def createInternal(conn: Option[SnowflakeConnectionV1]): Session = {
+    private[snowpark] def createInternal(conn: Option[SnowflakeSession]): Session = {
       conn match {
         case Some(_) =>
           setActiveSession(new Session(new ServerConnection(Map.empty, isScalaAPI, conn)))

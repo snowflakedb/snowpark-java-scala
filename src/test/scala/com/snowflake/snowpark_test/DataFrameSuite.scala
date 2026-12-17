@@ -1417,6 +1417,53 @@ trait DataFrameSuite extends TestData with BeforeAndAfterEach {
     checkAnswer(df, data)
   }
 
+  // The following tests cover scalar INTERVAL SELECT via DataFrame.collect() in both
+  // gate-OFF (Jdbc3ResultSetExt) and gate-ON (ServerConnection typed getObject) paths.
+  // They intentionally have no JavaStoredProcExclude so they run in the sproc compat suite.
+  test("sql SELECT scalar INTERVAL DAY TO SECOND collect") {
+    val df = session.sql("SELECT INTERVAL '1 02:03:04' DAY TO SECOND AS d")
+    val rows = df.collect()
+    assert(rows.length == 1)
+    // 1 day 2 h 3 m 4 s = 26*3600 + 3*60 + 4 = 93784 s
+    assert(rows(0).get(0) == Duration.ofSeconds(93784))
+  }
+
+  test("sql SELECT scalar INTERVAL YEAR TO MONTH collect") {
+    val df = session.sql("SELECT INTERVAL '2-3' YEAR TO MONTH AS m")
+    val rows = df.collect()
+    assert(rows.length == 1)
+    assert(rows(0).get(0) == Period.of(2, 3, 0))
+  }
+
+  test("sql SELECT null INTERVAL DAY TO SECOND collect") {
+    val df = session.sql("SELECT NULL::INTERVAL DAY TO SECOND AS d")
+    val rows = df.collect()
+    assert(rows.length == 1)
+    assert(rows(0).isNullAt(0))
+  }
+
+  test("sql SELECT null INTERVAL YEAR TO MONTH collect") {
+    val df = session.sql("SELECT NULL::INTERVAL YEAR TO MONTH AS m")
+    val rows = df.collect()
+    assert(rows.length == 1)
+    assert(rows(0).isNullAt(0))
+  }
+
+  test("sql SELECT negative INTERVAL DAY TO SECOND collect") {
+    val df = session.sql("SELECT INTERVAL '-3 04:05:06' DAY TO SECOND AS d")
+    val rows = df.collect()
+    assert(rows.length == 1)
+    // -3 days -4 h -5 m -6 s
+    assert(rows(0).get(0) == Duration.ofSeconds(-(3L * 86400 + 4 * 3600 + 5 * 60 + 6)))
+  }
+
+  test("sql SELECT negative INTERVAL YEAR TO MONTH collect") {
+    val df = session.sql("SELECT INTERVAL '-1-6' YEAR TO MONTH AS m")
+    val rows = df.collect()
+    assert(rows.length == 1)
+    assert(rows(0).get(0) == Period.of(-1, -6, 0))
+  }
+
   test("variant in array and map") {
     val schema = StructType(
       Seq(StructField("array", ArrayType(null)), StructField("map", MapType(null, null))))
